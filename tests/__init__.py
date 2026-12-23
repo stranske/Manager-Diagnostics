@@ -1,1 +1,1 @@
-"""Test package for my_project."""
+"""Test package for manager_diagnostics."""

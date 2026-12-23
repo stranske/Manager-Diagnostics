@@ -3,14 +3,14 @@ requires = ["setuptools>=82.0.1", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "my-project"
+name = "manager-diagnostics"
 version = "0.1.0"
-description = "Template Python project with stranske/Workflows CI integration"
+description = "Small, auditable diagnostics for hedge fund manager selection"
 readme = "README.md"
 requires-python = ">=3.13"
 license = {text = "MIT"}
 authors = [
-    {name = "Your Name", email = "your.email@example.com"},
+    {name = "stranske"},
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -20,7 +20,14 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
 ]
-dependencies = []
+dependencies = [
+    "numpy>=2.5",
+    "scipy>=1.18",
+    "openpyxl>=3.1",
+]
+
+[project.scripts]
+manager-diagnostics = "manager_diagnostics.cli:main"
 
 [project.optional-dependencies]
 dev = [
@@ -34,11 +41,12 @@ dev = [
     "referencing",
     "rfc3339-validator",
     "rfc3986-validator",
+    "formulas>=1.3",
 ]
 
 [project.urls]
-Homepage = "https://github.com/stranske/Template"
-Repository = "https://github.com/stranske/Template"
+Homepage = "https://github.com/stranske/Manager-Diagnostics"
+Repository = "https://github.com/stranske/Manager-Diagnostics"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -84,7 +92,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["my_project", "tools"]
+known-first-party = ["manager_diagnostics", "tools"]
 
 [tool.mypy]
 python_version = "3.13"
@@ -106,6 +114,10 @@ disallow_untyped_defs = false
 [[tool.mypy.overrides]]
 module = "scripts.*"
 ignore_errors = true
+
+[[tool.mypy.overrides]]
+module = ["scipy.*", "openpyxl.*", "formulas.*"]
+ignore_missing_imports = true
 
 [tool.black]
 line-length = 100

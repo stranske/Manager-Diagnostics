@@ -2,4 +2,4 @@
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PYTHONPATH="${repo_root}/src${PYTHONPATH:+:${PYTHONPATH}}"
-exec python -m my_project.reference_run "$1"
+exec python -m manager_diagnostics.reference_run "$1"

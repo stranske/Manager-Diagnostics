@@ -1,4 +1,4 @@
-"""Tests for the my_project Level 1 interoperability reference run."""
+"""Tests for the manager_diagnostics Level 1 interoperability reference run."""
 
 from __future__ import annotations
 
@@ -13,9 +13,9 @@ from typing import Any
 
 import pytest
 
-from my_project.boundary import REPO, sha256_file
-from my_project.reference_run import main as reference_run_main
-from my_project.reference_run import run_reference
+from manager_diagnostics.boundary import REPO, sha256_file
+from manager_diagnostics.reference_run import main as reference_run_main
+from manager_diagnostics.reference_run import run_reference
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
