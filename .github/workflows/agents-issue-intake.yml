@@ -1,0 +1,273 @@
+# Thin caller for issue intake - delegates to Workflows repo reusable workflow
+#
+# Two modes:
+# 1. Label-based (agent_bridge): Assigns agents to issues when labeled
+#    with agent:* labels
+# 2. ChatGPT sync (chatgpt_sync): Bulk creates issues from topic files
+#    with optional LangChain formatting
+#
+# Triggers:
+# - Issue opened/reopened/labeled with agent:* labels
+# - Manual dispatch for both modes
+#
+# Copy this file to: .github/workflows/agents-issue-intake.yml
+#
+# Required secrets:
+# - SERVICE_BOT_PAT: PAT for service bot account (comments, labels)
+# - OWNER_PR_PAT: PAT for creating PRs on behalf of repository owner
+name: Agents Issue Intake
+
+on:
+  issues:
+    types:
+      - opened
+      - reopened
+      - labeled
+      - unlabeled
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Mode: agent_bridge (label-based) or chatgpt_sync (bulk creation)"
+        required: false
+        type: choice
+        options:
+          - agent_bridge
+          - chatgpt_sync
+        default: agent_bridge
+      issue_number:
+        description: "[agent_bridge] Issue number to process"
+        required: false
+        type: string
+      bridge_agent:
+        description: "[agent_bridge] Agent to use (default route-weights chooser / codex)"
+        required: false
+        type: string
+        default: ""
+      post_codex_comment:
+        description: "[agent_bridge] Auto-post activation comment"
+        required: false
+        type: boolean
+        default: true
+      topic_files:
+        description: "[chatgpt_sync] Topic files to sync (e.g., topics.json, agents/*.md)"
+        required: false
+        type: string
+        default: ""
+      apply_langchain_formatting:
+        description: "[chatgpt_sync] Apply LangChain formatting to created issues"
+        required: false
+        type: boolean
+        default: false
+
+# NOTE: Top-level permissions block removed intentionally.
+# When caller workflows have top-level permissions AND call reusable workflows,
+# it can cause "startup_failure" with no jobs started.
+# Jobs that need specific permissions declare them at job level.
+
+jobs:
+  # Determine which mode to run
+  route:
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.determine.outputs.mode }}
+      should_run_bridge: ${{ steps.determine.outputs.should_run_bridge }}
+      should_run_sync: ${{ steps.determine.outputs.should_run_sync }}
+    steps:
+      - name: Determine mode
+        id: determine
+        run: |
+          echo "DEBUG: event_name=${{ github.event_name }}"
+          echo "DEBUG: inputs.mode=${{ inputs.mode }}"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            mode="${{ inputs.mode || 'agent_bridge' }}"
+          else
+            # Issue events always use agent_bridge mode
+            mode="agent_bridge"
+          fi
+          echo "DEBUG: final mode=${mode}"
+          echo "mode=${mode}" >> "$GITHUB_OUTPUT"
+
+          if [[ "${mode}" == "agent_bridge" ]]; then
+            echo "should_run_bridge=true" >> "$GITHUB_OUTPUT"
+            echo "should_run_sync=false" >> "$GITHUB_OUTPUT"
+          elif [[ "${mode}" == "chatgpt_sync" ]]; then
+            echo "should_run_bridge=false" >> "$GITHUB_OUTPUT"
+            echo "should_run_sync=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run_bridge=false" >> "$GITHUB_OUTPUT"
+            echo "should_run_sync=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Gate for agent_bridge mode: only proceed if issue has agent:* or agents:* label
+  check_labels:
+    needs: route
+    if: |
+      needs.route.outputs.should_run_bridge == 'true' &&
+      (github.event_name != 'issues' ||
+       (github.event.issue.state != 'closed' &&
+        (contains(toJson(github.event.issue.labels.*.name), 'agent:') ||
+         contains(toJson(github.event.issue.labels.*.name), 'agents:'))))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+      issue_number: ${{ steps.check.outputs.issue_number }}
+      agent: ${{ steps.check.outputs.agent }}
+    steps:
+      - name: Checkout delegation policy and registry
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/agents/registry.yml
+            .github/scripts/agent_delegation_policy.js
+            .github/scripts/rate_limit_receipt.js
+            .github/scripts/rate_limit_receipt.json
+            .github/scripts/agent_registry.js
+            config/model_registry.json
+          sparse-checkout-cone-mode: false
+      - name: Check labels and extract info
+        id: check
+        env:
+          DEFAULT_AGENT: ${{ inputs.bridge_agent }}
+          INPUT_ISSUE_NUMBER: ${{ inputs.issue_number }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const eventName = context.eventName;
+            const rawIssueInput = (process.env.INPUT_ISSUE_NUMBER || '').trim();
+            const parsedIssueInput = /^\d+$/.test(rawIssueInput) ? Number.parseInt(rawIssueInput, 10) : Number.NaN;
+            let issueNumber = !Number.isNaN(parsedIssueInput) && parsedIssueInput > 0 ? String(parsedIssueInput) : '';
+            const fs = require('fs');
+            const registryPath = './.github/scripts/agent_registry.js';
+            const policyPath = './.github/scripts/agent_delegation_policy.js';
+            let intakeChoice = {
+              agent: 'codex',
+              posterior: null,
+              poolState: 'static',
+              delegationSource: 'static',
+            };
+            let routeWeightsLine = 'route-weights: not consulted (DEFAULT_AGENT preset)';
+            if (!(process.env.DEFAULT_AGENT || '').trim()) {
+              try {
+                const { loadAgentRegistry } = require(registryPath);
+                const {
+                  loadRouteWeightsWithStatus,
+                  formatRouteWeightsStatus,
+                  chooseAgentForIntake,
+                } = require(policyPath);
+                const registry = loadAgentRegistry();
+                // The status line is built in the policy module, not here: github-script echoes
+                // this source into every log, so a literal here would match every run's log.
+                const routeWeightsLoad = await loadRouteWeightsWithStatus();
+                routeWeightsLine = formatRouteWeightsStatus(routeWeightsLoad);
+                if (!routeWeightsLoad.document) {
+                  throw new Error(routeWeightsLine);
+                }
+                core.info(routeWeightsLine);
+                intakeChoice = chooseAgentForIntake('implement', routeWeightsLoad.document, registry.agents);
+              } catch (error) {
+                core.warning(`Intake agent chooser failed; using static default codex: ${error.message}`);
+              }
+            }
+            if (!(process.env.DEFAULT_AGENT || '').trim() && intakeChoice?.agent) {
+              process.env.DEFAULT_AGENT = intakeChoice.agent;
+            }
+            const defaultAgent = (process.env.DEFAULT_AGENT || 'codex').trim() || 'codex';
+            await core.summary
+              .addHeading('Intake Agent Selection', 3)
+              .addTable([
+                [
+                  { data: 'Chosen Agent', header: true },
+                  { data: 'Posterior', header: true },
+                  { data: 'Pool State', header: true },
+                  { data: 'Default Agent', header: true },
+                  { data: 'Route Weights', header: true },
+                ],
+                [
+                  String(intakeChoice?.agent || defaultAgent),
+                  intakeChoice?.posterior !== null && intakeChoice?.posterior !== undefined
+                    ? String(intakeChoice.posterior)
+                    : 'n/a',
+                  String(intakeChoice?.poolState || intakeChoice?.pool_state || 'static'),
+                  defaultAgent,
+                  routeWeightsLine,
+                ],
+              ])
+              .write();
+            let agent = defaultAgent;
+
+            if (eventName === 'issues') {
+              // One list of non-agent labels (agents:formatted, agent:auto, ...) and one list of
+              // intake holds, both in agent_registry.js and shared with the root intake and the
+              // reusable bridge. A control label must not become the agent or override agent:codex.
+              const { agentKeyFromLabel, findIntakeHoldLabels } = require(registryPath);
+              const issue = context.payload.issue;
+              issueNumber = String(issue.number);
+              const labels = issue.labels.map(l => l.name);
+
+              // A held issue never starts the bridge. Removing the hold fires `unlabeled`,
+              // which runs this check again.
+              const holds = findIntakeHoldLabels(labels);
+              if (holds.length > 0) {
+                core.info(`Issue #${issueNumber} is held by ${holds.join(', ')}; bridge not started.`);
+                core.setOutput('should_run', 'false');
+                return;
+              }
+
+              const agentKey = labels.map(agentKeyFromLabel).find(Boolean);
+              if (agentKey) {
+                agent = agentKey;
+              } else if (!labels.some(l => String(l).toLowerCase() === 'agent:auto')) {
+                core.setOutput('should_run', 'false');
+                return;
+              }
+              // agent:auto alone: the route-weights chooser's agent (defaultAgent) takes it.
+            }
+
+            core.setOutput('should_run', 'true');
+            core.setOutput('issue_number', issueNumber);
+            core.setOutput('agent', agent);
+            console.log(`Processing issue #${issueNumber} with agent: ${agent}`);
+
+  # Agent bridge mode: Call the Workflows repo reusable issue bridge
+  bridge:
+    needs: [route, check_labels]
+    if: |
+      needs.route.outputs.should_run_bridge == 'true' &&
+      needs.check_labels.outputs.should_run == 'true'
+    uses: stranske/Workflows/.github/workflows/reusable-agents-issue-bridge.yml@main
+    with:
+      agent: ${{ needs.check_labels.outputs.agent }}
+      issue_number: ${{ needs.check_labels.outputs.issue_number }}
+      mode: "create"
+      force_mode: true
+      # Skip post_agent_comment for codex - CLI keepalive loop handles it,
+      # posting @codex would trigger UI agent alongside CLI causing conflicts
+      post_agent_comment: >-
+        ${{ github.event_name == 'workflow_dispatch'
+            && (inputs.post_codex_comment && 'true' || 'false')
+            || (needs.check_labels.outputs.agent != 'codex' && 'true' || 'false') }}
+    secrets:
+      service_bot_pat: ${{ secrets.SERVICE_BOT_PAT }}
+      owner_pr_pat: ${{ secrets.OWNER_PR_PAT }}
+      workflows_app_id: ${{ secrets.WORKFLOWS_APP_ID }}
+      workflows_app_private_key: ${{ secrets.WORKFLOWS_APP_PRIVATE_KEY }}
+
+  # ChatGPT sync mode: Call the Workflows repo reusable workflow with sync capability
+  sync:
+    needs: route
+    if: needs.route.outputs.should_run_sync == 'true'
+    permissions:
+      contents: write
+      issues: write
+      id-token: write
+      models: read
+      pull-requests: write
+    uses: stranske/Workflows/.github/workflows/agents-63-issue-intake.yml@main
+    with:
+      intake_mode: "chatgpt_sync"
+      source: ${{ inputs.topic_files }}
+      apply_langchain_formatting: ${{ inputs.apply_langchain_formatting && 'true' || 'false' }}
+    secrets: inherit

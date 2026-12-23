@@ -1,0 +1,41 @@
+# Thin caller for Python CI - delegates to Workflows repo reusable workflow
+# No local scripts required - all logic is centralized in stranske/Workflows
+#
+# This workflow runs:
+# - Lint (Ruff)
+# - Format check (Black)
+# - Type checking (mypy)
+# - Tests (pytest) on Python 3.13 and 3.14
+#
+# NOTE: Do NOT add a top-level 'permissions:' block here. It causes
+# startup_failure when calling reusable workflows. The reusable workflow
+# defines its own permissions.
+#
+# NOTE: Do NOT add a 'pull_request:' trigger here. Gate (pr-00-gate.yml)
+# already runs the same reusable Python CI on every pull request. Adding
+# a parallel pull_request trigger here causes a second concurrent
+# invocation of the reusable workflow that hits a startup_failure
+# (interaction between secrets: inherit and pull_request from same-repo
+# branches). Production consumers (Counter_Risk, Inv-Man-Intake,
+# Trend_Model_Project, etc.) all omit pull_request: from ci.yml.
+#
+# Copy this file to: .github/workflows/ci.yml
+# Also copy: autofix-versions.env to .github/workflows/autofix-versions.env
+name: CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  python:
+    name: Python CI
+    uses: stranske/Workflows/.github/workflows/reusable-10-ci-python.yml@main
+    with:
+      python-versions: '["3.13", "3.14"]'
+      typecheck: true
+      coverage: true
+      coverage-python-version: '3.14'
+      coverage-min: '80'
+    secrets: inherit

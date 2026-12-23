@@ -1,0 +1,13 @@
+{
+  "schema_version": "interop-producer/v1",
+  "repo": "stranske/Template",
+  "reference_run": {
+    "command": [
+      "python",
+      "-m",
+      "my_project.reference_run",
+      "{output}"
+    ],
+    "timeout_seconds": 120
+  }
+}

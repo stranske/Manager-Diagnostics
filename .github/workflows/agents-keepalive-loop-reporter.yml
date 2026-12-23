@@ -1,0 +1,469 @@
+name: Keepalive Loop Reporter
+
+on:
+  # zizmor: ignore[dangerous-triggers] trusted default-branch sparse checkout only with persist-credentials false; no PR head checkout
+  workflow_run:
+    workflows: ["Agents Gate Followups"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Open PR whose current authority obligations should be replayed'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  resolve-target:
+    name: Resolve reporter target
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.conclusion != 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      skip: ${{ steps.applicability.outputs.skip }}
+      lock_pr_number: ${{ steps.applicability.outputs.lock_pr_number }}
+      pr_number: ${{ steps.applicability.outputs.pr_number }}
+      ordinary_target: ${{ steps.applicability.outputs.ordinary_target }}
+      outcome: ${{ steps.applicability.outputs.outcome }}
+    steps:
+      - name: Checkout reporter classifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+          sparse-checkout-cone-mode: false
+          fetch-depth: 1
+
+      - name: Classify unassociated dispatch
+        id: applicability
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const { classifyReporterRun } =
+              require('./.github/scripts/keepalive_reporter_applicability.js');
+            try {
+              if (context.eventName === 'workflow_dispatch') {
+                const resolved = Number(context.payload.inputs?.pr_number || 0);
+                if (!Number.isSafeInteger(resolved) || resolved <= 0 ||
+                    String(resolved) !== String(context.payload.inputs?.pr_number || '')) {
+                  throw new Error('Authority replay requires a canonical positive PR number');
+                }
+                core.setOutput('skip', 'false');
+                core.setOutput('lock_pr_number', String(resolved));
+                core.setOutput('pr_number', String(resolved));
+                core.setOutput('ordinary_target', 'false');
+                core.setOutput('outcome', 'resolved');
+                return;
+              }
+              const result = await classifyReporterRun({
+                github, owner: context.repo.owner, repo: context.repo.repo,
+                run: context.payload.workflow_run,
+              });
+              const associated = Number(context.payload.workflow_run.pull_requests?.[0]?.number || 0);
+              const resolved = Number(result.prNumber || associated || 0);
+              if (result.status !== 'skip' &&
+                  (!Number.isSafeInteger(resolved) || resolved <= 0)) {
+                throw new Error('Reporter target did not resolve to a positive PR number');
+              }
+              // A cancelled run with a verified absent index prepared no receipt.
+              // Indexed cancellations still resolve; failed runs retain their alarm.
+              if (result.status === 'skip' && result.reason ===
+                  'unassociated run has no verified dispatch classification' &&
+                  context.payload.workflow_run.conclusion !== 'cancelled') {
+                throw new Error(result.reason);
+              }
+              core.setOutput('outcome', result.status === 'skip' ? 'no-report-needed' : 'resolved');
+              if (result.status === 'skip') {
+                // Say WHY, in the one place an operator looks. A silent skip and a skip that
+                // could not verify provenance are different facts; #3839 existed because the
+                // job reported neither, it just went red.
+                const why = result.reason || 'no reportable target';
+                core.notice(`Keepalive reporter skipped: ${why} ` +
+                  `(upstream run ${context.payload.workflow_run.id}, ` +
+                  `conclusion ${context.payload.workflow_run.conclusion})`);
+                await core.summary
+                  .addHeading('Keepalive reporter: no report produced', 3)
+                  .addRaw(`Reason: ${why}\n\n`)
+                  .addRaw(`Upstream run: ${context.payload.workflow_run.id} ` +
+                    `(${context.payload.workflow_run.conclusion})\n`)
+                  .write();
+              }
+              core.setOutput('skip', result.status === 'skip' ? 'true' : 'false');
+              core.setOutput('lock_pr_number', resolved > 0 ? String(resolved) : '');
+              core.setOutput('pr_number', result.targetSource === 'ordinary-run-name' ?
+                String(result.prNumber) : '');
+              core.setOutput('ordinary_target',
+                result.targetSource === 'ordinary-run-name' ? 'true' : 'false');
+            } catch (error) {
+              // A missing target denies all PR mutation, but must not silence the alarm.
+              const upstream = context.payload.workflow_run || {};
+              const outcome = context.eventName === 'workflow_run' ? 'unresolved' : 'invalid-input';
+              core.setOutput('outcome', outcome);
+              core.setOutput('skip', 'false');
+              core.setOutput('lock_pr_number', '');
+              core.setOutput('pr_number', '');
+              core.setOutput('ordinary_target', 'false');
+              const reason = String(error.message || error).slice(0, 2000);
+              const details = [
+                `Repository: ${context.repo.owner}/${context.repo.repo}`,
+                `Upstream run: ${upstream.id || 'unavailable'}`,
+                `Attempt: ${upstream.run_attempt || 'unavailable'}`,
+                `Conclusion: ${upstream.conclusion || upstream.status || 'unavailable'}`,
+                `Event: ${upstream.event || 'unavailable'}`,
+                `Head: ${upstream.head_sha || 'unavailable'}`,
+                `Reporter outcome: ${outcome}`,
+                `Target resolution: ${reason}`,
+                'No PR state was changed. Recover the verified target, then retry the reporter.',
+              ].join('\n');
+              const escaped = details.replace(/&/g, '&amp;').replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+              try {
+                await core.summary.addHeading('Keepalive report could not resolve its target', 2)
+                  .addRaw(`<pre>${escaped}</pre>`).write();
+              } catch (summaryError) {
+                core.error(`Reporter diagnostic summary unavailable: ${summaryError.message}`);
+              }
+              // Keep the run red after publishing the diagnostic; never invent a PR binding.
+              core.setFailed(`Reporter applicability unavailable: ${reason}`);
+            }
+
+  report:
+    name: Report keepalive completion
+    needs: resolve-target
+    if: >-
+      needs.resolve-target.result == 'success' &&
+      needs.resolve-target.outputs.skip != 'true' &&
+      needs.resolve-target.outputs.lock_pr_number != '' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.conclusion != 'skipped'))
+    concurrency:
+      group: keepalive-loop-reporter-${{ needs.resolve-target.outputs.lock_pr_number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      actions: read
+    steps:
+      - name: Checkout keepalive scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            .github/agents/registry.yml
+            scripts/state_fingerprint.py
+          sparse-checkout-cone-mode: false
+          fetch-depth: 1
+
+      - name: Compute state fingerprint
+        id: fingerprint
+        if: needs.resolve-target.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: >-
+            ${{ github.event.workflow_run.pull_requests[0].number ||
+                needs.resolve-target.outputs.pr_number || '' }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            {
+              echo "should_run=true"
+              echo "reason=authority-replay"
+              echo "current_hash="
+              echo "prior_hash="
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -z "${PR_NUMBER:-}" ]; then
+            {
+              echo "should_run=true"
+              echo "reason=no-pr-context"
+              echo "current_hash="
+              echo "prior_hash="
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          python - <<'PY' > /tmp/state-fingerprint-inputs.json
+          import hashlib
+          import json
+          import os
+
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as handle:
+              event = json.load(handle)
+          run = event.get("workflow_run") or {}
+          run_state = {
+              "pr_number": int(os.environ["PR_NUMBER"]),
+              "run_id": int(run.get("id") or 0),
+              "run_attempt": int(run.get("run_attempt") or 1),
+              "head_sha": run.get("head_sha") or "",
+              "status": run.get("status") or "",
+              "conclusion": run.get("conclusion") or "",
+          }
+          state_hash = hashlib.sha256(
+              json.dumps(run_state, sort_keys=True, separators=(",", ":")).encode("utf-8")
+          ).hexdigest()
+          print(json.dumps({"keepalive_run_state_hash": state_hash}, sort_keys=True))
+          PY
+
+          python scripts/state_fingerprint.py compare \
+            --workflow "${GITHUB_WORKFLOW}" \
+            --inputs "$(cat /tmp/state-fingerprint-inputs.json)" \
+            --storage pr-comment
+
+      - name: Report unchanged state skip
+        if: steps.fingerprint.outputs.should_run == 'false'
+        run: echo "Skipped - ${{ steps.fingerprint.outputs.reason }}"
+
+      - name: Mint KEEPALIVE_APP reporter token
+        id: reporter_keepalive_app_token
+        if: >-
+          steps.fingerprint.outputs.should_run == 'true' &&
+          github.event.workflow_run.conclusion != 'success' &&
+          env.KEEPALIVE_APP_ID != '' &&
+          env.KEEPALIVE_APP_PRIVATE_KEY != ''
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
+        continue-on-error: true
+        env:
+          KEEPALIVE_APP_ID: ${{ secrets.KEEPALIVE_APP_ID || '' }}
+          KEEPALIVE_APP_PRIVATE_KEY: ${{ secrets.KEEPALIVE_APP_PRIVATE_KEY || '' }}
+        with:
+          client-id: ${{ env.KEEPALIVE_APP_ID }}
+          private-key: ${{ env.KEEPALIVE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: write
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: read
+
+      - name: Mint WORKFLOWS_APP reporter token
+        id: reporter_workflows_app_token
+        if: >-
+          steps.fingerprint.outputs.should_run == 'true' &&
+          github.event.workflow_run.conclusion != 'success' &&
+          steps.reporter_keepalive_app_token.outputs.token == '' &&
+          env.WORKFLOWS_APP_ID != '' &&
+          env.WORKFLOWS_APP_PRIVATE_KEY != ''
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
+        env:
+          WORKFLOWS_APP_ID: ${{ secrets.WORKFLOWS_APP_ID || '' }}
+          WORKFLOWS_APP_PRIVATE_KEY: ${{ secrets.WORKFLOWS_APP_PRIVATE_KEY || '' }}
+        with:
+          client-id: ${{ env.WORKFLOWS_APP_ID }}
+          private-key: ${{ env.WORKFLOWS_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: write
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: read
+
+      - name: Require trusted keepalive reporter writer
+        if: >-
+          steps.fingerprint.outputs.should_run == 'true' &&
+          github.event.workflow_run.conclusion != 'success'
+        env:
+          KEEPALIVE_REPORTER_TOKEN: >-
+            ${{
+              steps.reporter_keepalive_app_token.outputs.token ||
+              steps.reporter_workflows_app_token.outputs.token ||
+              ''
+            }}
+        run: |
+          if [ -z "$KEEPALIVE_REPORTER_TOKEN" ]; then
+            echo "::error::A dedicated keepalive or Workflows App token is required to report trusted keepalive state."
+            exit 1
+          fi
+
+      - name: Update summary for cancelled/failed runs
+        id: update-summary
+        if: >-
+          steps.fingerprint.outputs.should_run == 'true' &&
+          github.event.workflow_run.conclusion != 'success'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          CLASSIFIED_PR_NUMBER: ${{ needs.resolve-target.outputs.pr_number || '' }}
+          LOCK_PR_NUMBER: ${{ needs.resolve-target.outputs.lock_pr_number || '' }}
+          CLASSIFIED_ORDINARY_TARGET: ${{ needs.resolve-target.outputs.ordinary_target || 'false' }}
+          KEEPALIVE_SUMMARY_WRITER: >-
+            ${{
+              steps.reporter_keepalive_app_token.outputs.token != '' &&
+              'stranske-keepalive[bot]' ||
+              'agents-workflows-bot[bot]'
+            }}
+        with:
+          github-token: >-
+            ${{
+              steps.reporter_keepalive_app_token.outputs.token ||
+              steps.reporter_workflows_app_token.outputs.token
+            }}
+          script: |
+            const run = context.payload?.workflow_run || {};
+            const { replayReporterAuthority } =
+              require('./.github/scripts/keepalive_reporter_applicability.js');
+            const replayPrNumber = Number(
+              process.env.LOCK_PR_NUMBER ||
+              process.env.CLASSIFIED_PR_NUMBER ||
+              run.pull_requests?.[0]?.number ||
+              0
+            );
+            let replay = { results: [] };
+            try {
+              replay = await replayReporterAuthority({
+                github, context, prNumber: replayPrNumber,
+                writerLogin: process.env.KEEPALIVE_SUMMARY_WRITER || '',
+              });
+              core.info(`Authority replay outcomes: ${JSON.stringify(replay.results)}`);
+            } catch (error) {
+              if (context.eventName === 'workflow_dispatch') {
+                throw error;
+              }
+              core.warning(
+                `Authority replay failed: ${error.message}; continuing to reconciliation.`,
+              );
+            }
+            if (context.eventName === 'workflow_dispatch') {
+              return;
+            }
+            let prNumber = Number(
+              run.pull_requests?.[0]?.number || process.env.CLASSIFIED_PR_NUMBER || 0
+            );
+
+            const conclusion = String(run.conclusion || run.status || '').toLowerCase();
+            if (!conclusion || conclusion === 'success' || conclusion === 'skipped') {
+              core.info(
+                `Keepalive run conclusion=${conclusion || 'unknown'}; ` +
+                'no post summary needed.'
+              );
+              return;
+            }
+
+            const { loadKeepaliveState } = require('./.github/scripts/keepalive_state.js');
+            const { updateKeepaliveLoopSummary } = require('./.github/scripts/keepalive_loop.js');
+            const { getWorkerExecutionEvidence } = require('./.github/scripts/keepalive_worker_evidence.js');
+            const { recoverReporterAuthority } =
+              require('./.github/scripts/keepalive_reporter_applicability.js');
+
+            const workerEvidence = await getWorkerExecutionEvidence(
+              github, context.repo.owner, context.repo.repo, run.id, run.run_attempt || 1,
+              run.head_sha || ''
+            );
+            core.info(`Originating worker execution evidence: ${workerEvidence}`);
+            if (workerEvidence === 'unknown') {
+              // The one unknown that is not a failure: an attempt cancelled before any job
+              // existed (exact proof in keepalive_worker_evidence.js). Everything else that
+              // is unknown still fails closed below.
+              const { getCancelledBeforeStartEvidence } =
+                require('./.github/scripts/keepalive_worker_evidence.js');
+              const startEvidence = await getCancelledBeforeStartEvidence(
+                github, context.repo.owner, context.repo.repo, run.id, run.run_attempt || 1,
+                run.head_sha || ''
+              );
+              if (startEvidence === 'cancelled-before-start') {
+                const why = `upstream run ${run.id} attempt ${run.run_attempt || 1} ` +
+                  'was cancelled before any job started (0 jobs)';
+                core.notice(`Keepalive reporter not applicable: ${why}`);
+                await core.summary
+                  .addHeading('Keepalive reporter: not applicable', 3)
+                  .addRaw(`${why}; no authority receipt was prepared and no keepalive ` +
+                    'state was marked running by that attempt.\n')
+                  .write();
+                return;
+              }
+              core.setFailed('Originating worker execution evidence is unknown; retry this reporter');
+              return;
+            }
+            let authorityRecovery;
+            try {
+              authorityRecovery = await recoverReporterAuthority({
+                github, context, run, workerEvidence,
+                writerLogin: process.env.KEEPALIVE_SUMMARY_WRITER || '', prNumber,
+              });
+            } catch (error) {
+              core.setFailed(`Authority reconciliation unavailable: ${error.message}`);
+              return;
+            }
+            prNumber = authorityRecovery.prNumber;
+            const authorityTarget = authorityRecovery.authorityTarget;
+            const ownerAttempt = authorityRecovery.ownerAttempt;
+            core.info(
+              `Attempt-bound authority reconciliation: ` +
+              `${authorityRecovery.reconciliation?.status || authorityRecovery.status}`
+            );
+            if (['projected', 'superseded'].includes(authorityRecovery.status)) {
+              return;
+            }
+
+            const { state } = await loadKeepaliveState({ github, context, prNumber, trace: '' });
+            if (process.env.CLASSIFIED_ORDINARY_TARGET === 'true' &&
+                state?.running_owner_attempt !== ownerAttempt) {
+              core.info(
+                'Ordinary dispatch target no longer belongs to the originating run attempt; ' +
+                'skipping stale cleanup.'
+              );
+              return;
+            }
+            if (!state || state.running !== true) {
+              core.info('Keepalive state not marked as running; skipping post summary.');
+              return;
+            }
+
+            const inputs = {
+              pr_number: prNumber,
+              head_sha: authorityTarget?.state?.head_sha || run.head_sha || '',
+              action: 'run',
+              reason: '',
+              agent_execution_started: workerEvidence === 'started' ? true :
+                workerEvidence === 'not-started' ? false : '',
+              authority_owner_attempt:
+                ownerAttempt,
+              gate_conclusion: state.gate_conclusion || '',
+              iteration: state.iteration || 0,
+              max_iterations: state.max_iterations || 0,
+              failure_threshold: state.failure_threshold || 3,
+              tasks_total: state.tasks?.total ?? 0,
+              tasks_unchecked: state.tasks?.unchecked ?? 0,
+              keepalive_enabled: state.keepalive_enabled ?? 'true',
+              autofix_enabled: state.autofix_enabled ?? '',
+              agent_type: state.agent_type || 'codex',
+              trace: state.trace || '',
+              run_result: conclusion,
+              run_url: run.html_url || '',
+              rounds_without_task_completion: state.rounds_without_task_completion || 0,
+              trusted_summary_author: process.env.KEEPALIVE_SUMMARY_WRITER || '',
+            };
+
+            await updateKeepaliveLoopSummary({ github, context, core, inputs });
+
+      - name: Persist state fingerprint
+        if: >-
+          steps.fingerprint.outputs.should_run == 'true' &&
+          steps.fingerprint.outputs.current_hash != '' &&
+          steps.update-summary.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: >-
+            ${{ github.event.workflow_run.pull_requests[0].number ||
+                needs.resolve-target.outputs.pr_number || '' }}
+        run: |
+          python scripts/state_fingerprint.py store \
+            --workflow "${GITHUB_WORKFLOW}" \
+            --hash "${{ steps.fingerprint.outputs.current_hash }}" \
+            --storage pr-comment

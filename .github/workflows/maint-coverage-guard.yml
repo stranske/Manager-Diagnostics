@@ -1,0 +1,733 @@
+name: Maint Coverage Guard
+
+'on':
+  schedule:
+    - cron: '45 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Rate limit gate: skip non-critical coverage checks when API quota is low
+  # This ensures keepalive and core workflows get priority (threshold: 2000)
+  rate-limit-check:
+    name: Rate limit gate
+    runs-on: ubuntu-latest
+    outputs:
+      proceed: ${{ steps.check.outputs.proceed || 'true' }}
+      remaining: ${{ steps.check.outputs.remaining || '' }}
+    steps:
+      # Mint GitHub App token early to use for API calls (avoids rate limits)
+      - name: Mint GitHub App Token
+        id: app_token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
+        continue-on-error: true
+        with:
+          client-id: ${{ secrets.WORKFLOWS_APP_ID || '0' }}
+          private-key: ${{ secrets.WORKFLOWS_APP_PRIVATE_KEY || 'dummy' }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name || github.repository }}
+          permission-contents: read
+
+      - name: Checkout retry helpers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ steps.app_token.outputs.token || github.token }}
+          sparse-checkout: |
+            .github/actions/setup-api-client
+            .github/scripts/error_classifier.js
+            .github/scripts/github-api-with-retry.js
+            .github/scripts/token_load_balancer.js
+          sparse-checkout-cone-mode: false
+
+      - name: Setup API client
+        uses: ./.github/actions/setup-api-client
+        with:
+          # named inputs, not the whole secrets context (see #3185)
+          github_token: ${{ github.token }}
+          service_bot_pat: ${{ secrets.SERVICE_BOT_PAT }}
+          actions_bot_pat: ${{ secrets.ACTIONS_BOT_PAT }}
+          owner_pr_pat: ${{ secrets.OWNER_PR_PAT }}
+          agents_automation_pat: ${{ secrets.AGENTS_AUTOMATION_PAT }}
+          workflows_app_id: ${{ secrets.WORKFLOWS_APP_ID }}
+          workflows_app_private_key: ${{ secrets.WORKFLOWS_APP_PRIVATE_KEY }}
+          keepalive_app_id: ${{ secrets.KEEPALIVE_APP_ID }}
+          keepalive_app_private_key: ${{ secrets.KEEPALIVE_APP_PRIVATE_KEY }}
+          gh_app_id: ${{ secrets.GH_APP_ID }}
+          gh_app_private_key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          app_1_id: ${{ secrets.APP_1_ID }}
+          app_1_private_key: ${{ secrets.APP_1_PRIVATE_KEY }}
+          app_2_id: ${{ secrets.APP_2_ID }}
+          app_2_private_key: ${{ secrets.APP_2_PRIVATE_KEY }}
+
+
+
+      - name: Check API quota
+        id: check
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          # Higher threshold than orchestrator (1000) so keepalive runs first
+          RATE_LIMIT_THRESHOLD: '2000'
+        with:
+          script: |
+            // # best-effort: this ancillary API failure is logged; reconciliation or the primary workflow result remains authoritative.
+            const threshold = parseInt(process.env.RATE_LIMIT_THRESHOLD || '2000', 10);
+            const fs = require('fs');
+            const retryHelperPath = './.github/scripts/github-api-with-retry.js';
+            const retryHelpers = fs.existsSync(retryHelperPath)
+              ? require(retryHelperPath)
+              : {
+                  withRetry: (fn) => fn(),
+                  paginateWithRetry: (githubInstance, method, params) =>
+                    githubInstance.paginate(method, params),
+                };
+            const { withRetry } = retryHelpers;
+            try {
+              const { data } = await withRetry(() => github.rest.rateLimit.get());
+              const remaining = data?.resources?.core?.remaining || 0;
+              const limit = data?.resources?.core?.limit || 5000;
+              const proceed = remaining >= threshold;
+
+              core.setOutput('proceed', proceed ? 'true' : 'false');
+              core.setOutput('remaining', String(remaining));
+
+              if (!proceed) {
+                const reset = data?.resources?.core?.reset || 0;
+                const resetTime = new Date(reset * 1000).toISOString();
+                const notice = `Deferring coverage guard: API quota low (${remaining}/${limit}).`;
+                core.notice(`${notice} Resets at ${resetTime}`);
+                const quotaMessage = [
+                  'API quota too low for non-critical health checks',
+                  `(${remaining}/${limit} remaining).`,
+                ].join(' ');
+                await core.summary
+                  .addHeading('Coverage Guard Deferred', 3)
+                  .addRaw(quotaMessage)
+                  .addEOL()
+                  .addRaw(`Threshold: ${threshold}. Resets at: ${resetTime}`)
+                  .write();
+              }
+            } catch (error) {
+              core.warning(`Rate limit check failed: ${error.message}. Proceeding anyway.`);
+              core.setOutput('proceed', 'true');
+            }
+
+  guard:
+    name: coverage baseline monitor
+    needs: rate-limit-check
+    if: >-
+      ${{ needs.rate-limit-check.outputs.proceed == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      # Mint GitHub App token early to use for API calls (avoids rate limits)
+      - name: Mint GitHub App Token
+        id: app_token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
+        continue-on-error: true
+        with:
+          client-id: ${{ secrets.WORKFLOWS_APP_ID || '0' }}
+          private-key: ${{ secrets.WORKFLOWS_APP_PRIVATE_KEY || 'dummy' }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name || github.repository }}
+          permission-contents: read
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Locate latest coverage producer run
+        id: discover
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const { owner, repo } = context.repo;
+            const fs = require('fs');
+            const integration = owner.toLowerCase() === 'stranske' &&
+              repo.toLowerCase() === 'workflows-integration-tests';
+            const defaultBranch = integration ? context.payload.repository?.default_branch : '';
+            if (integration && !defaultBranch) {
+              core.setFailed('Integration coverage requires the repository default branch.');
+              return;
+            }
+            // WHICH WORKFLOW CARRIES THIS REPO'S COVERAGE IS A PER-REPO FACT, AND IT WAS HARDCODED.
+            //
+            // Two repos are invisible to this guard for the same reason, and neither is
+            // misconfigured. stranske/Counter_Risk deliberately measures coverage on ci.yml -- its
+            // Gate carries an explicit "PR Gate is optimized for fast feedback. Full coverage
+            // enforcement runs on main" rationale. stranske/Orchestrator publishes its only honest
+            // figure (80.3% combined, against the 34.11% its Gate reports for pytest alone) from a
+            // job in ci.yml, because 79 of its 102 modules are exercised by --selftest subprocesses
+            // that pytest-cov cannot see. A guard that can only ever look at pr-00-gate.yml reports
+            // "no coverage" for both, which is indistinguishable from a repo that has none.
+            //
+            // Read from config/coverage-baseline.json, which is the right home: it is already the
+            // per-repo coverage config and is explicitly EXCLUDED from template sync ("Each repo
+            // maintains its own coverage baseline"), so a repo can answer this without diverging
+            // from the synced workflow.
+            //
+            // The default is exactly the previous behaviour, so no repo changes unless it opts in,
+            // and an unreadable or malformed config falls back to it rather than failing: a guard
+            // that died on its own config would be worse than one that looks in one place.
+            const DEFAULT_WORKFLOWS = ['.github/workflows/pr-00-gate.yml'];
+            const configuredWorkflowIds = (declared) =>
+              Array.isArray(declared)
+                ? declared
+                    .filter((workflow) => typeof workflow === 'string')
+                    .map((workflow) => workflow.trim())
+                    .filter(Boolean)
+                : [];
+            const errorMessage = (error) =>
+              error instanceof Error ? error.message : String(error);
+            let workflowIds = DEFAULT_WORKFLOWS;
+            let workflowSource = 'default';
+            try {
+              const cfgRaw = fs.readFileSync('config/coverage-baseline.json', 'utf8');
+              const cfg = JSON.parse(cfgRaw);
+              const declared = configuredWorkflowIds(cfg.source_workflows);
+              if (declared.length) {
+                workflowIds = declared;
+                workflowSource = 'config/coverage-baseline.json';
+              }
+            } catch (err) {
+              core.info(
+                `coverage-baseline.json not read for source_workflows (${errorMessage(err)}); ` +
+                  'using the default workflow list'
+              );
+            }
+            const retryHelperPath = './.github/scripts/github-api-with-retry.js';
+            const retryHelpers = fs.existsSync(retryHelperPath)
+              ? require(retryHelperPath)
+              : {
+                  withRetry: (fn) => fn(),
+                  paginateWithRetry: (githubInstance, method, params) =>
+                    githubInstance.paginate(method, params),
+                };
+            const { paginateWithRetry, withRetry } = retryHelpers;
+            // The Integration fixture publishes the guarded Full lane in its main CI.
+            if (integration) {
+              workflowIds = ['.github/workflows/ci.yml'];
+              workflowSource = 'Integration CI';
+            }
+            core.info(`Searching for coverage in: ${workflowIds.join(', ')} (from ${workflowSource})`);
+
+            // Every configured workflow is listed and the runs POOLED, rather than stopping at the
+            // first that returns anything. A repo can legitimately publish coverage from more than
+            // one workflow, and taking only the first would make the ORDER of a config list into a
+            // silent filter.
+            let runs = [];
+            const searched = [];
+            for (const wf of workflowIds) {
+              try {
+                const found = await paginateWithRetry(
+                  github, github.rest.actions.listWorkflowRuns,
+                  {
+                    owner,
+                    repo,
+                    workflow_id: wf,
+                    status: 'completed',
+                    per_page: 100,
+                    ...(integration ? { branch: defaultBranch, event: 'push' } : {}),
+                  },
+                );
+                const successfulForWorkflow = found
+                  .filter((run) => integration
+                    ? run.status === 'completed' && run.conclusion === 'success' &&
+                      run.event === 'push' && run.head_branch === defaultBranch
+                    : ['success', 'neutral'].includes(run.conclusion || ''))
+                  .sort(
+                    (a, b) =>
+                      new Date(b.run_started_at || b.created_at || 0) -
+                      new Date(a.run_started_at || a.created_at || 0),
+                  )
+                  .slice(0, 10);
+                searched.push(
+                  `${wf} (${found.length} run(s); ${successfulForWorkflow.length} successful probed)`,
+                );
+                runs = runs.concat(successfulForWorkflow);
+              } catch (err) {
+                // A workflow named in config that does not exist here is a CONFIG error worth
+                // naming, not a reason to abandon the others.
+                searched.push(`${wf} (UNAVAILABLE: ${errorMessage(err)})`);
+              }
+            }
+
+            if (!runs.length) {
+              core.warning(`No successful or neutral completed runs found in: ${searched.join('; ')}`);
+              core.setOutput('run_id', '');
+              core.setFailed(
+                integration
+                  ? `Coverage verification requires a successful Integration CI push on ${defaultBranch}. ` +
+                    `Searched: ${searched.join('; ')}.`
+                  : 'Coverage verification requires at least one successful or neutral completed run ' +
+                    `in a configured workflow. Searched: ${searched.join('; ')}. If this repo ` +
+                    'publishes coverage elsewhere, add source_workflows to config/coverage-baseline.json.'
+              );
+              return;
+            }
+
+            const runsToProbe = runs.sort(
+              (a, b) =>
+                new Date(b.run_started_at || b.created_at || 0) -
+                new Date(a.run_started_at || a.created_at || 0),
+            );
+            // THE PAYLOAD IS THE ONLY REQUIREMENT, AND IT HAS TWO NAMES IN THE WILD.
+            // pr-00-gate.yml uploads it under the ARTIFACT name `gate-coverage.json` (the FILE
+            // inside is gate-coverage.json; the step conflated the two), while this guard was
+            // written against `gate-coverage`. A paired literal in two files that disagreed, so
+            // the guard probed ten successful runs, found two of three artifacts every time, and
+            // reported no usable run at all -- in every consumer repo, for as long as it existed.
+            //
+            // Accept BOTH here rather than renaming the producer: pr-00-gate.yml is distributed
+            // create-only, so a producer rename reaches NEW repos only, while this file is
+            // sync-managed and reaches all of them.
+            //
+            // AND IT HAS A THIRD SHAPE, WHICH IS THE ONE ALMOST EVERY REPO ACTUALLY USES. The
+            // producer runs under a version matrix, so the artifact it publishes is suffixed:
+            // `gate-coverage-3.12-1` and `gate-coverage-3.13-1`. Measured 2026-08-30 across the
+            // lane fleet, EIGHT repos published a trend, a summary and both suffixed payloads --
+            // everything this job needs -- and every one was skipped, because an exact-name list
+            // can never match a name that carries a matrix suffix. The guard had failed in all 13
+            // repos, continuously; two more names would not have fixed it, so the match is by
+            // PREFIX with the non-payload artifacts excluded by name.
+            //
+            // Note what the exclusions are: `-trend`, `-trend-history`, `-summary` and `-delta`
+            // all share the `gate-coverage` prefix, so a bare prefix match would have selected the
+            // TREND as the payload and compared coverage against itself.
+            const coveragePayloadNames = ['gate-coverage', 'gate-coverage.json'];
+            const payloadPrefix = 'gate-coverage';
+            const notAPayload = /^gate-coverage-(trend|summary|delta)/;
+            const payloadCandidates = (names) => {
+              const exact = coveragePayloadNames.filter((name) => names.has(name));
+              const suffixed = [...names]
+                .filter((name) => name.startsWith(payloadPrefix) && !notAPayload.test(name))
+                .filter((name) => !coveragePayloadNames.includes(name))
+                .sort();
+              // Exact names first so a repo where this already worked is untouched; the suffixed
+              // ones are SORTED rather than taken in listing order, because the API's order is not
+              // stable and a coverage figure that depends on it would move for no reason.
+              return [...exact, ...suffixed];
+            };
+            // The guard cannot evaluate a baseline from the payload alone: coverage_guard.py
+            // deliberately treats a missing trend payload as a no-op.  Only select runs that
+            // carry the trend artifact, otherwise this job can report success without checking
+            // coverage or updating a breach issue.
+            // Numbered matrix payloads encode the producer's attempt in their name.
+            // Exact legacy names keep their existing priority.
+            const matrixAttempt = (name) =>
+              name.match(/^gate-coverage-\d+(?:\.\d+)+-(\d+)$/)?.[1];
+            const trendArtifactName = 'gate-coverage-trend';
+            const historyArtifactName = 'gate-coverage-trend-history';
+            let candidate = null;
+            let resolvedPayloadId = '';
+            let resolvedTrendId = '';
+            let resolvedPayloadName = '';
+            let fallbackArtifactIds = [];
+            let resolvedTrendName = '';
+            let resolvedHistoryName = '';
+            const seenCoverageArtifacts = new Set();
+            const seenPayloadArtifacts = new Set();
+            for (const run of runsToProbe) {
+              let artifacts = [];
+              try {
+                artifacts = await paginateWithRetry(
+                  github,
+                  github.rest.actions.listWorkflowRunArtifacts,
+                  {
+                    owner,
+                    repo,
+                    run_id: run.id,
+                    per_page: 100,
+                  },
+                );
+              } catch (error) {
+                core.warning(
+                  `Skipping coverage run ${run.id}; artifact lookup failed: ${error.message}`,
+                );
+                continue;
+              }
+
+              if (integration) {
+                // The payload includes the attempt number. Bind the unsuffixed trend to
+                // that same attempt by its server creation time, then download both by ID.
+                const attempt = run.run_attempt;
+                const startedAt = Date.parse(run.run_started_at);
+                const finishedAt = Date.parse(run.updated_at);
+                const fromAttempt = artifacts.filter(({ id, expired, created_at }) => {
+                  const createdAt = Date.parse(created_at);
+                  return !expired && Number.isSafeInteger(id) && id > 0 &&
+                    createdAt >= startedAt && createdAt <= finishedAt;
+                });
+                const payloads = fromAttempt.filter(({ name }) =>
+                  name === `full-coverage-3.14-${attempt}`);
+                const trends = fromAttempt.filter(({ name }) => name === 'full-coverage-trend');
+                if (Number.isSafeInteger(attempt) && attempt > 0 &&
+                    payloads.length === 1 && trends.length === 1) {
+                  candidate = run;
+                  resolvedPayloadName = payloads[0].name;
+                  resolvedPayloadId = String(payloads[0].id);
+                  resolvedTrendName = trends[0].name;
+                  resolvedTrendId = String(trends[0].id);
+                  break;
+                }
+                core.info(`Skipping Integration CI run ${run.id}; no unique Full 3.14 payload and trend for attempt ${attempt}.`);
+                continue;
+              }
+
+              // Accumulated ACROSS runs so the failure message can distinguish "no coverage
+              // artifacts anywhere" from "artifacts under names this job cannot use". Those are
+              // opposite findings and only one of them means coverage is off.
+              const attempt = String(run.run_attempt || '');
+              const availableArtifacts = artifacts.filter((artifact) => {
+                const artifactAttempt = matrixAttempt(artifact.name);
+                return !artifact.expired && (!attempt || !artifactAttempt || artifactAttempt === attempt);
+              });
+              const availableCoverageArtifactNames = new Set(
+                availableArtifacts.map((artifact) => artifact.name),
+              );
+              for (const name of availableCoverageArtifactNames) {
+                if (name.startsWith(payloadPrefix)) seenCoverageArtifacts.add(name);
+              }
+              const candidateNames = payloadCandidates(availableCoverageArtifactNames);
+              for (const name of candidateNames) seenPayloadArtifacts.add(name);
+              const payloadName = candidateNames[0] || '';
+              if (candidateNames.length > 1) {
+                core.info(
+                  `Gate run ${run.id} carries ${candidateNames.length} coverage payloads ` +
+                    `(${candidateNames.join(', ')}); trying ${payloadName} first.`,
+                );
+              }
+              const trendArtifact = availableArtifacts.find(({ name }) => name === trendArtifactName);
+              if (payloadName && trendArtifact) {
+                candidate = run;
+                resolvedPayloadName = payloadName;
+                const alternates = new Set(candidateNames.slice(1));
+                fallbackArtifactIds = availableArtifacts
+                  .filter(({ name, id }) =>
+                    attempt && matrixAttempt(name) === attempt &&
+                    alternates.has(name) && Number.isSafeInteger(id) && id > 0,
+                  )
+                  .map(({ id }) => id);
+                // A trend has no attempt suffix. Use its server creation time to bind
+                // an alternate report to the same completed attempt as its trend.
+                const trendCreatedAt = Date.parse(trendArtifact.created_at || '');
+                const startedAt = Date.parse(run.run_started_at || '');
+                const finishedAt = Date.parse(run.updated_at || '');
+                if (
+                  fallbackArtifactIds.length &&
+                  trendCreatedAt >= startedAt && trendCreatedAt <= finishedAt &&
+                  Number.isSafeInteger(trendArtifact.id) && trendArtifact.id > 0
+                ) {
+                  fallbackArtifactIds.push(trendArtifact.id);
+                } else {
+                  fallbackArtifactIds = [];
+                }
+                resolvedTrendName = trendArtifactName;
+                resolvedHistoryName = availableCoverageArtifactNames.has(historyArtifactName)
+                  ? historyArtifactName
+                  : '';
+                break;
+              }
+              core.info(
+                [
+                  `Skipping Gate run ${run.id}; required coverage artifacts are incomplete.`,
+                  payloadName
+                    ? `Found payload ${payloadName} but no ${trendArtifactName}.`
+                    : seenCoverageArtifacts.size
+                      ? `No usable payload among ${[...seenCoverageArtifacts].sort().join(', ')}.`
+                      : 'This run published no gate-coverage artifacts at all.',
+                ].join(' '),
+              );
+            }
+
+            if (!candidate) {
+              if (integration) {
+                core.setOutput('run_id', '');
+                core.setFailed('Coverage verification requires a Full 3.14 payload and trend from the same Integration CI attempt.');
+                return;
+              }
+              // THREE FINDINGS, NOT ONE. "This repo does not measure coverage", "it measures it
+              // and publishes it under a name I do not recognise" and "it publishes a payload but
+              // no trend" have completely different fixes, and the single message this replaced
+              // asserted the first in all three cases. It told eight repos that were measuring
+              // coverage, and publishing it, to go and switch coverage on.
+              core.warning(
+                seenCoverageArtifacts.size === 0
+                  ? [
+                      'Unable to locate a recent successful Gate workflow run carrying any',
+                      'gate-coverage artifact. Coverage is most likely not being measured here:',
+                      'check that the reusable CI caller sets coverage: true and',
+                      'enable-soft-gate: true.',
+                    ].join(' ')
+                  : seenPayloadArtifacts.size === 0
+                    ? [
+                        'Gate runs DID publish gate-coverage artifacts, but none matched a',
+                        'supported payload shape.',
+                        `Seen: ${[...seenCoverageArtifacts].sort().join(', ')}.`,
+                        `A payload is any gate-coverage* artifact except ${'-trend'}/-summary/-delta.`,
+                        'Coverage IS being measured in this repo, but the payload names are',
+                        'unusable by this guard; align the producer name or matcher.',
+                      ].join(' ')
+                    : [
+                        'Gate runs DID publish usable coverage payloads, but none had the required',
+                        `${trendArtifactName} on the same run.`,
+                        `Payloads seen: ${[...seenPayloadArtifacts].sort().join(', ')}.`,
+                        'Coverage IS being measured in this repo; publish the missing trend',
+                        'artifact rather than enabling coverage again.',
+                      ].join(' '),
+              );
+              core.setOutput('run_id', '');
+              const missingPairReason =
+                seenCoverageArtifacts.size === 0
+                  ? 'no gate-coverage artifacts were published'
+                  : seenPayloadArtifacts.size === 0
+                    ? 'published coverage artifact names did not match a supported payload shape'
+                    : `coverage payloads were published without ${trendArtifactName}`;
+              core.setFailed(`Coverage verification could not proceed: ${missingPairReason}.`);
+              return;
+            }
+
+            core.setOutput('run_id', String(candidate.id || ''));
+            core.setOutput('run_number', String(candidate.run_number || ''));
+            // The downloader learns the names from the producer's actual artifact list instead of
+            // repeating a literal. A name that is discovered cannot drift from the name that
+            // exists, which is the whole defect this replaces.
+            core.setOutput('coverage_artifact_name', resolvedPayloadName);
+            core.setOutput('coverage_artifact_id', resolvedPayloadId);
+            core.setOutput('coverage_fallback_artifact_ids', fallbackArtifactIds.join(','));
+            core.setOutput('trend_artifact_name', resolvedTrendName);
+            core.setOutput('trend_artifact_id', resolvedTrendId);
+            core.setOutput('history_artifact_name', resolvedHistoryName);
+            core.setOutput('run_url', candidate.html_url || '');
+            const url = candidate.html_url || 'no url';
+            const producer = integration ? 'Integration CI' : 'Gate workflow';
+            core.notice(`Using ${producer} run ${candidate.id} (${url})`);
+
+      - name: Download coverage trend artifact
+        if: ${{ steps.discover.outputs.trend_artifact_name }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ !steps.discover.outputs.trend_artifact_id && steps.discover.outputs.trend_artifact_name || '' }}
+          artifact-ids: ${{ steps.discover.outputs.trend_artifact_id }}
+          run-id: ${{ steps.discover.outputs.run_id }}
+          path: coverage_artifacts/trend
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Each immutable cache saves the accumulated history after this guard run.
+      # Restore the newest repository history, independently of the producer run.
+      - name: Restore coverage recovery history
+        if: ${{ steps.discover.outputs.run_id }}
+        id: coverage-trend-history-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: coverage_artifacts/history
+          key: coverage-guard-history-v1-${{ github.repository }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            coverage-guard-history-v1-${{ github.repository }}-
+
+      - name: Download coverage payload artifact
+        if: ${{ steps.discover.outputs.coverage_artifact_name }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ !steps.discover.outputs.coverage_artifact_id && steps.discover.outputs.coverage_artifact_name || '' }}
+          artifact-ids: ${{ steps.discover.outputs.coverage_artifact_id }}
+          run-id: ${{ steps.discover.outputs.run_id }}
+          path: coverage_artifacts/payload
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Locate preferred coverage report
+        id: coverage_report
+        if: ${{ steps.discover.outputs.coverage_artifact_name }}
+        run: |
+          cat > "$RUNNER_TEMP/find-coverage-report.py" <<'COVERAGE_LOCATOR'
+          import json
+          from pathlib import Path
+          import sys
+
+          root = Path(sys.argv[1])
+          known = (
+              "coverage/runtimes/3.14/coverage.json",
+              "coverage/runtimes/3.13/coverage.json",
+              "artifacts/coverage/runtimes/3.14/coverage.json",
+              "artifacts/coverage/runtimes/3.13/coverage.json",
+              "gate-coverage.json",
+              "coverage.json",
+          )
+          candidates = [root / name for name in known]
+          candidates.extend(Path(name) for name in sys.argv[2:])
+          candidates.extend(sorted(root.rglob("*.json")))
+          for path in candidates:
+              if "\n" in str(path) or "\r" in str(path):
+                  continue
+              try:
+                  data = json.loads(path.read_text(encoding="utf-8"))
+              except (OSError, ValueError):
+                  continue
+              totals = data.get("totals") if isinstance(data, dict) else None
+              percent = totals.get("percent_covered") if isinstance(totals, dict) else None
+              if isinstance(percent, str):
+                  try:
+                      percent = float(percent)
+                  except ValueError:
+                      continue
+              if type(percent) in (int, float) and 0 <= percent <= 100:
+                  print(path)
+                  break
+          COVERAGE_LOCATOR
+          report="$(python "$RUNNER_TEMP/find-coverage-report.py" \
+            coverage_artifacts/payload coverage_artifacts/coverage.json)"
+          printf 'path=%s\n' "$report" >> "$GITHUB_OUTPUT"
+
+      - name: Download same-attempt coverage and trend alternatives
+        id: coverage_alternates
+        if: ${{ !steps.coverage_report.outputs.path && steps.discover.outputs.coverage_fallback_artifact_ids != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ steps.discover.outputs.coverage_fallback_artifact_ids }}
+          run-id: ${{ steps.discover.outputs.run_id }}
+          path: ${{ runner.temp }}/coverage-guard-fallback-${{ github.run_id }}-${{ github.run_attempt }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run coverage guard
+        if: ${{ steps.discover.outputs.run_id }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COVERAGE_RUN_URL: ${{ steps.discover.outputs.run_url }}
+          COVERAGE_RUN_NUMBER: ${{ steps.discover.outputs.run_number }}
+          COVERAGE_PATH: ${{ steps.coverage_report.outputs.path }}
+          COVERAGE_ALTERNATES: ${{ steps.coverage_alternates.outputs.download-path }}
+        run: |
+          # Try multiple possible artifact paths (workflow uses different naming)
+          TREND_PATH=""
+          HISTORY_PATH="coverage_artifacts/history/coverage-trend-history.ndjson"
+
+          # Check for trend artifact
+          for candidate in \
+            "coverage_artifacts/trend/coverage-trend.json" \
+            "coverage_artifacts/coverage-trend.json"; do
+            if [ -f "$candidate" ]; then
+              TREND_PATH="$candidate"
+              break
+            fi
+          done
+
+          # Check for trend history artifact
+          for candidate in \
+            "coverage_artifacts/history/coverage-trend-history.ndjson" \
+            "coverage_artifacts/trend/coverage-trend-history.ndjson" \
+            "coverage_artifacts/coverage-trend-history.ndjson"; do
+            if [ -f "$candidate" ]; then
+              HISTORY_PATH="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$COVERAGE_PATH" ] && [ -n "$COVERAGE_ALTERNATES" ]; then
+            # The fallback action downloads at least two artifacts into named directories.
+            # Never use an independently cached trend for an alternate measured report.
+            TREND_PATH=""
+            fallback_trend="$COVERAGE_ALTERNATES/gate-coverage-trend/coverage-trend.json"
+            if [ -f "$fallback_trend" ]; then
+              TREND_PATH="$fallback_trend"
+              for payload_dir in "$COVERAGE_ALTERNATES"/gate-coverage-[0-9]*; do
+                [ -d "$payload_dir" ] || continue
+                COVERAGE_PATH="$(python "$RUNNER_TEMP/find-coverage-report.py" "$payload_dir")"
+                if [ -n "$COVERAGE_PATH" ]; then
+                  echo "Using measured coverage from the selected producer attempt's alternate payload."
+                  break
+                fi
+              done
+            fi
+          fi
+
+          # Build args
+          ARGS=(
+            --repo "${{ github.repository }}"
+            --run-url "${{ steps.discover.outputs.run_url }}"
+          )
+
+          if [ -n "$TREND_PATH" ]; then
+            ARGS+=(--trend-path "$TREND_PATH")
+          fi
+
+          if [ -n "$COVERAGE_PATH" ]; then
+            ARGS+=(--coverage-path "$COVERAGE_PATH")
+          fi
+
+          if [ -n "$HISTORY_PATH" ]; then
+            ARGS+=(--history-path "$HISTORY_PATH")
+          fi
+
+          if [ -f "config/coverage-baseline.json" ]; then
+            ARGS+=(--baseline-path "config/coverage-baseline.json")
+          fi
+
+          if [ -z "$TREND_PATH" ] || [ -z "$COVERAGE_PATH" ]; then
+            echo "Required coverage artifacts are missing after download."
+            echo "TREND_PATH=${TREND_PATH:-<missing>}"
+            echo "COVERAGE_PATH=${COVERAGE_PATH:-<missing>}"
+            # WHAT WAS ACTUALLY THERE. Without this, the message says a file is missing and gives
+            # no way to tell "the artifact was empty" from "the artifact was full and nothing in
+            # it looked like a coverage report" -- and the second is what really happened.
+            echo "--- files downloaded (the search covered every .json among these) ---"
+            find coverage_artifacts -type f 2>/dev/null | head -50 || echo "(coverage_artifacts is absent or empty)"
+            if [ -n "$COVERAGE_ALTERNATES" ]; then
+              find "$COVERAGE_ALTERNATES" -type f | head -50
+            fi
+            exit 1
+          fi
+
+          python tools/coverage_guard.py "${ARGS[@]}"
+
+      - name: Save coverage recovery history
+        if: ${{ always() && steps.discover.outputs.run_id && hashFiles('coverage_artifacts/history/coverage-trend-history.ndjson') != '' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: coverage_artifacts/history
+          key: ${{ steps.coverage-trend-history-cache.outputs.cache-primary-key }}
+
+
+  # A SKIPPED GUARD USED TO BE INDISTINGUISHABLE FROM A PASSING ONE. `guard` is gated on the
+  # rate-limit job, so when quota is low the job is skipped and the WORKFLOW IS GREEN with nothing
+  # checked. stranske/Workflows' three most recent runs all read `success` at the workflow level
+  # and `coverage baseline monitor: skipped` at the job level -- which is how a monitor that has
+  # never once executed came to look healthy for months. This job always runs and says which
+  # happened, so the run's own summary distinguishes "checked, and it was fine" from "did not
+  # check". It deliberately does NOT fail on a deferral: the quota gate is legitimate, and turning
+  # a deferral into a red would train everyone to ignore the red.
+  report:
+    name: coverage guard outcome
+    needs: [rate-limit-check, guard]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Record whether the guard actually evaluated
+        env:
+          PROCEED: ${{ needs.rate-limit-check.outputs.proceed }}
+          GUARD_RESULT: ${{ needs.guard.result }}
+        run: |
+          if [ "${GUARD_RESULT}" = "skipped" ]; then
+            if [ "${PROCEED}" = "true" ]; then
+              REASON="the guard job was skipped for a reason other than API quota"
+            else
+              REASON="API quota was below the threshold, so the check was deferred"
+            fi
+            {
+              echo "### Coverage guard: NOT EVALUATED"
+              echo ""
+              echo "Coverage was **not** checked on this run - ${REASON}."
+              echo "A green run here does not mean coverage is healthy."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice title=Coverage guard not evaluated::${REASON}"
+          else
+            echo "### Coverage guard: evaluated (${GUARD_RESULT})" >> "$GITHUB_STEP_SUMMARY"
+          fi
