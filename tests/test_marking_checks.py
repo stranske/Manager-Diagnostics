@@ -649,3 +649,107 @@ def test_marking_checks_pure_function_guards_and_negative_first_lag() -> None:
     assert rhos[0] < 0.0
     assert q_val > 0.0
     assert p_val < 0.05
+
+
+def test_marking_checks_uses_the_last_months_and_recalculates_other_settings(
+    tmp_path: Path,
+) -> None:
+    """A file longer than the window, six lags and another alpha: still the last 36 months."""
+    fund_dir = _copy_example(tmp_path / "fund")
+    example = (DATA_DIR / "returns.csv").read_text(encoding="utf-8").splitlines()
+    earlier = [f"2022-{month:02d},{0.09 if month % 2 else -0.09}" for month in range(1, 13)]
+    (fund_dir / "returns.csv").write_text(
+        "\n".join([example[0], *earlier, *example[1:]]) + "\n", encoding="utf-8"
+    )
+    out_dir = tmp_path / "out"
+    code = cli.main(
+        [
+            "marking-checks",
+            "--fund-dir",
+            str(fund_dir),
+            "--out",
+            str(out_dir),
+            "--window",
+            "36",
+            "--lags",
+            "6",
+            "--alpha",
+            "0.2",
+        ]
+    )
+    assert code == 0
+
+    payload = json.loads((out_dir / "marking-checks.json").read_text(encoding="utf-8"))
+    assert payload["window"] == {"first_month": "2023-01", "last_month": "2025-12", "months": 36}
+    assert payload["lags"] == 6
+    assert payload["alpha"] == pytest.approx(0.2)
+    # The fund's six-lag numbers on the 36-month example; the twelve earlier months are ignored.
+    assert payload["fund"]["q"] == pytest.approx(14.187145, abs=TOL)
+    assert payload["fund"]["p_value"] == pytest.approx(0.027614, abs=TOL)
+    assert payload["peers"]["complete_count"] == 5
+    for row in payload["peers"]["rows"]:
+        assert len(row["autocorrelations"]) == 6
+        assert row["flag"] == (row["p_value"] < 0.2)
+    assert payload["peers"]["expected_by_chance"] == pytest.approx(1.0)
+
+    xlsx_path = out_dir / "marking-checks.xlsx"
+    assert array_formulas(xlsx_path) == []
+    book = openpyxl.load_workbook(xlsx_path, data_only=False)
+    assert book["data"]["A2"].value == "2023-01"
+    ws_checks = book["checks"]
+    headers = [ws_checks.cell(1, col).value for col in range(1, ws_checks.max_column + 1)]
+    assert headers[4:10] == [f"rho_{lag}" for lag in range(1, 7)]
+    solution = formulas.ExcelModel().loads(str(xlsx_path)).finish().calculate()
+    prefix = f"'[{xlsx_path.name}]CHECKS'!"
+
+    expected_rows: list[tuple[str, dict[str, Any]]] = [("fund", payload["fund"])]
+    expected_rows.extend((row["name"], row) for row in payload["peers"]["rows"])
+    for row_idx, (series_name, expected) in enumerate(expected_rows, start=2):
+        assert ws_checks.cell(row_idx, 1).value == series_name
+        wanted = [
+            *expected["autocorrelations"],
+            expected["q"],
+            expected["p_value"],
+            1.0 if expected["flag"] else 0.0,
+        ]
+        for offset, expected_value in enumerate(wanted):
+            cell = ws_checks.cell(row_idx, 5 + offset)
+            assert isinstance(cell.value, str) and cell.value.startswith("=")
+            excel_value = _extract_scalar(solution[f"{prefix}{cell.coordinate}"])
+            assert excel_value == pytest.approx(expected_value, abs=TOL)
+
+
+def test_marking_checks_refuses_a_number_too_long_to_convert(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out_dir = tmp_path / "out"
+    for option in ("--window", "--lags"):
+        code = cli.main(
+            [
+                "marking-checks",
+                "--fund-dir",
+                str(DATA_DIR),
+                "--out",
+                str(out_dir),
+                option,
+                "9" * 5000,
+            ]
+        )
+        printed = capsys.readouterr().out
+        assert code == 2
+        assert printed.startswith("not computed:")
+        assert len(printed) < 200
+        assert not out_dir.exists()
+
+
+def test_marking_checks_output_path_that_is_a_file_is_not_computed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    blocked = tmp_path / "out"
+    blocked.write_text("already here", encoding="utf-8")
+    code = cli.main(
+        ["marking-checks", "--fund-dir", str(DATA_DIR), "--out", str(blocked), "--window", "36"]
+    )
+    assert code == 2
+    assert capsys.readouterr().out.startswith("not computed: cannot write the output files")
+    assert blocked.read_text(encoding="utf-8") == "already here"

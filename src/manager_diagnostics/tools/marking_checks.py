@@ -147,7 +147,10 @@ def _parse_whole(
     maximum: int | None = None,
 ) -> int:
     bound = f"from {minimum} to {maximum}" if maximum is not None else f"of {minimum} or more"
-    message = f"{name} must be a whole number {bound} (got {raw!r})"
+    shown = repr(raw)
+    if len(shown) > 40:
+        shown = f"{shown[:37]}..."
+    message = f"{name} must be a whole number {bound} (got {shown})"
     if isinstance(raw, bool):
         raise NotComputedError(message)
     if isinstance(raw, int):
@@ -156,7 +159,11 @@ def _parse_whole(
         text = raw.strip()
         if not _INT_PATTERN.fullmatch(text):
             raise NotComputedError(message)
-        value = int(text)
+        try:
+            value = int(text)
+        except ValueError as error:
+            # Python refuses to convert a number of several thousand digits.
+            raise NotComputedError(message) from error
     else:
         raise NotComputedError(message)
 
@@ -502,11 +509,15 @@ def run(args: Namespace) -> int:
         print(f"not computed: {error}")
         return 2
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    write_workbook(out_dir / "marking-checks.xlsx", result)
     payload = build_json_payload(result)
-    (out_dir / "marking-checks.json").write_text(
-        json.dumps(payload, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        write_workbook(out_dir / "marking-checks.xlsx", result)
+        (out_dir / "marking-checks.json").write_text(
+            json.dumps(payload, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except OSError as error:
+        print(f"not computed: cannot write the output files: {error}")
+        return 2
     return 0
