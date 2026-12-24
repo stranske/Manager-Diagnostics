@@ -1,0 +1,20 @@
+{
+  "classes": [
+    {
+      "name": "A",
+      "management_fee_rate": 0.012,
+      "performance_fee_rate": 0.2,
+      "hurdle_rate": 0.0,
+      "high_water_mark": true,
+      "crystallisation_months": 12
+    },
+    {
+      "name": "B",
+      "management_fee_rate": 0.018,
+      "performance_fee_rate": 0.15,
+      "hurdle_rate": 0.0,
+      "high_water_mark": true,
+      "crystallisation_months": 12
+    }
+  ]
+}
