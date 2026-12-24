@@ -392,6 +392,14 @@ def simulate(config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _months_label(record: dict[str, Any], key: str, censored_label: str) -> int | str:
+    """Months to fire for the workbook: the number, the censored text, or why there is none."""
+    if record["paths_from_clear"] == 0:
+        return "not computed: no clear paths"
+    value = record[key]
+    return censored_label if value is None else int(value)
+
+
 def write_workbook(path: Path, config: dict[str, Any], payload: dict[str, Any]) -> None:
     """Write ``rule-calibrator.xlsx`` with ``inputs``, ``summary``, and ``simulation`` sheets."""
     book = Workbook()
@@ -541,20 +549,12 @@ def write_workbook(path: Path, config: dict[str, Any], payload: dict[str, Any]) 
         ws_sim.cell(
             row=offset,
             column=8,
-            value=(
-                censored_label
-                if record["median_months_to_fire"] is None
-                else record["median_months_to_fire"]
-            ),
+            value=(_months_label(record, "median_months_to_fire", censored_label)),
         )
         ws_sim.cell(
             row=offset,
             column=9,
-            value=(
-                censored_label
-                if record["p90_months_to_fire"] is None
-                else record["p90_months_to_fire"]
-            ),
+            value=(_months_label(record, "p90_months_to_fire", censored_label)),
         )
 
     book.save(path)

@@ -447,3 +447,36 @@ def test_rule_calibrator_vectorised_matches_pure_functions() -> None:
     assert rec["paths_from_clear"] == len(clear_firsts)
     assert rec["median_months_to_fire"] == censored_quantile(clear_firsts, 0.5)
     assert rec["p90_months_to_fire"] == censored_quantile(clear_firsts, 0.9)
+
+
+def test_rule_calibrator_no_clear_paths_is_not_computed(tmp_path: Path) -> None:
+    """A rule fired on every path at month 0 has no time to fire; the workbook must say so."""
+
+    fund = tmp_path / "fund"
+    fund.mkdir()
+    config = {
+        "expected": {"active_return": 0.03, "tracking_error": 0.06},
+        "changed": [{"name": "gone", "active_return": 0.0}],
+        "rules": [
+            {"name": "always fired", "statistic": "mean", "window_months": 36, "threshold": 0.5},
+            {"name": "never fires", "statistic": "mean", "window_months": 12, "threshold": -0.9},
+        ],
+        "horizon_months": 24,
+        "paths": 1000,
+        "seed": 1,
+    }
+    (fund / "rules.json").write_text(json.dumps(config), encoding="utf-8")
+    out = tmp_path / "out"
+    assert cli.main(["rule-calibrator", "--fund-dir", str(fund), "--out", str(out)]) == 0
+
+    sheet = openpyxl.load_workbook(out / "rule-calibrator.xlsx")["simulation"]
+    rows = {(row[0], row[1]): row for row in sheet.iter_rows(min_row=7, values_only=True)}
+    for scenario in ("expected", "gone"):
+        fired = rows[("always fired", scenario)]
+        assert fired[4] == 0
+        assert fired[7] == "not computed: no clear paths"
+        assert fired[8] == "not computed: no clear paths"
+        clear = rows[("never fires", scenario)]
+        assert clear[4] == 1000
+        assert clear[7] == "more than 24 months"
+        assert clear[8] == "more than 24 months"
