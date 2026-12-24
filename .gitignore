@@ -96,3 +96,9 @@ node_modules/
 
 # END WORKFLOWS STATUS FILES
 *.egg-info/
+
+# Coverage data written by test runs
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
