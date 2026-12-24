@@ -1,0 +1,479 @@
+"""Tests for the fee replay diagnostic."""
+
+from __future__ import annotations
+
+import json
+import re
+from argparse import Namespace
+from pathlib import Path
+
+import formulas
+import numpy as np
+import pytest
+from openpyxl import load_workbook
+from openpyxl.cell.cell import Cell
+
+from manager_diagnostics import cli
+from manager_diagnostics.inputs import InputError
+from manager_diagnostics.tools import fee_replay
+
+DATA = Path(__file__).parent / "data" / "fee_replay"
+TOL = 1e-6
+
+
+def _default_terms(**overrides: object) -> dict[str, object]:
+    terms: dict[str, object] = {
+        "name": "test",
+        "management_fee_rate": 0.0,
+        "performance_fee_rate": 0.20,
+        "hurdle_rate": 0.0,
+        "high_water_mark": True,
+        "crystallisation_months": 1,
+    }
+    terms.update(overrides)
+    return terms
+
+
+def _scalar(cell: object) -> float:
+    value = cell.value[0]  # type: ignore[attr-defined]
+    if isinstance(value, np.ndarray):
+        return float(value.flat[0])
+    return float(value)
+
+
+def _assert_close(actual: float, expected: float) -> None:
+    assert abs(actual - expected) < TOL
+
+
+def test_fee_replay_vectors() -> None:
+    g1 = [0.10, -0.10, 0.10]
+    base = _default_terms()
+
+    rows = fee_replay.replay_fees(g1, base)
+    for row, paid, nav in zip(rows, [2.0, 0.0, 0.0], [108.0, 97.2, 106.92], strict=True):
+        _assert_close(row["paid"], paid)
+        _assert_close(row["net_nav"], nav)
+
+    rows = fee_replay.replay_fees(g1, _default_terms(high_water_mark=False))
+    _assert_close(rows[2]["paid"], 1.944)
+    _assert_close(rows[2]["net_nav"], 104.976)
+
+    rows = fee_replay.replay_fees(g1, _default_terms(crystallisation_months=3))
+    _assert_close(rows[2]["paid"], 1.78)
+    _assert_close(rows[0]["net_nav"], 108.0)
+    _assert_close(rows[1]["net_nav"], 99.0)
+    _assert_close(rows[2]["net_nav"], 107.12)
+    for row, nr in zip(rows, [0.08, -0.083333, 0.082020], strict=True):
+        _assert_close(row["net_return"], nr)
+
+    rows = fee_replay.replay_fees(
+        [0.0] * 12,
+        _default_terms(management_fee_rate=0.012, performance_fee_rate=0.0),
+    )
+    _assert_close(rows[0]["net_nav"], 99.9)
+    _assert_close(rows[11]["net_nav"], 98.806578)
+    _assert_close(sum(r["management_fee"] for r in rows), 1.193421)
+
+    rows = fee_replay.replay_fees(
+        [0.01] * 12,
+        _default_terms(
+            performance_fee_rate=0.20,
+            hurdle_rate=0.06,
+            crystallisation_months=12,
+        ),
+    )
+    _assert_close(rows[5]["net_nav"], 105.521612)
+    _assert_close(rows[11]["paid"], 1.336501)
+    _assert_close(rows[11]["net_nav"], 111.346002)
+
+    g5 = [0.02] * 12 + [-0.015] * 12 + [0.01] * 12
+    rows = fee_replay.replay_fees(g5, _default_terms(crystallisation_months=12))
+    for paid, index in zip([5.364836, 0.0, 0.0], [11, 23, 35], strict=True):
+        _assert_close(rows[index]["paid"], paid)
+    _assert_close(rows[-1]["net_nav"], 114.162161)
+    _assert_close(rows[-1]["high_water_mark"], 121.459344)
+    _assert_close(rows[-1]["high_water_mark"] / rows[-1]["net_nav"] - 1, 0.063919)
+
+    rows = fee_replay.replay_fees(
+        g5,
+        _default_terms(crystallisation_months=12, high_water_mark=False),
+    )
+    _assert_close(rows[-1]["net_nav"], 111.592353)
+    for paid, index in zip([5.364836, 0.0, 2.569808], [11, 23, 35], strict=True):
+        _assert_close(rows[index]["paid"], paid)
+
+    v6_gross = [
+        x / 100.0
+        for x in [3, -2, 4, 1, -5, 2, 3, -1, 2, 4, -3, 5, -6, -4, 3, 5, 2, 4, 1, 3, -2, 2, 3, 1]
+    ]
+    class_a = _default_terms(
+        name="A",
+        management_fee_rate=0.012,
+        performance_fee_rate=0.20,
+        crystallisation_months=12,
+    )
+    rows_a = fee_replay.replay_fees(v6_gross, class_a)
+    summary_a = fee_replay.summarize_class(v6_gross, rows_a)
+    _assert_close(rows_a[11]["net_nav"], 109.482030)
+    _assert_close(rows_a[23]["net_nav"], 118.828497)
+    _assert_close(rows_a[11]["paid"], 2.370507)
+    _assert_close(rows_a[23]["paid"], 2.336617)
+    # Issue text lists 2.569695 (sum of monthly fees rounded to 6 dp); rules 1–6 give 2.569692…
+    _assert_close(summary_a["total_management_fee"], 2.569692081295803)
+    _assert_close(summary_a["total_incentive_fee"], 4.707124)
+    _assert_close(summary_a["annualized_gross_return"], 0.125915)
+    _assert_close(summary_a["annualized_net_return"], 0.090085)
+    _assert_close(summary_a["fee_drag"], 0.035830)
+
+    class_b = _default_terms(
+        name="B",
+        management_fee_rate=0.018,
+        performance_fee_rate=0.15,
+        crystallisation_months=12,
+    )
+    rows_b = fee_replay.replay_fees(v6_gross, class_b)
+    summary_b = fee_replay.summarize_class(v6_gross, rows_b)
+    _assert_close(summary_b["ending_net_nav"], 118.832465)
+    _assert_close(summary_b["total_management_fee"], 3.844278487783726)
+    _assert_close(summary_b["total_incentive_fee"], 3.323376)
+    _assert_close(summary_b["annualized_net_return"], 0.090103)
+
+    rows = fee_replay.replay_fees([0.05, -0.08, 0.01], base)
+    for row, nav in zip(rows, [104.0, 95.68, 96.6368], strict=True):
+        _assert_close(row["net_nav"], nav)
+    _assert_close(rows[-1]["high_water_mark"] / rows[-1]["net_nav"] - 1, 0.076195)
+
+
+_RANGE_IN_FORMULA = re.compile(
+    r"(?:'[^']+'!)?\$?[A-Z]{1,3}\$?\d+:\$?[A-Z]{1,3}\$?\d+",
+    re.IGNORECASE,
+)
+_OPS = frozenset("+-*/^<>=")
+
+
+def _formula_applies_operator_to_range(formula: str) -> bool:
+    if not isinstance(formula, str) or not formula.startswith("="):
+        return False
+    body = formula[1:]
+    for match in _RANGE_IN_FORMULA.finditer(body):
+        start, end = match.start(), match.end()
+        index = start - 1
+        while index >= 0 and body[index] in " \t":
+            index -= 1
+        if index >= 0 and body[index] in _OPS:
+            return True
+        index = start - 1
+        while index >= 0 and (body[index].isdigit() or body[index] in "."):
+            index -= 1
+        if index >= 0 and body[index] in _OPS:
+            return True
+        index = end
+        while index < len(body) and body[index] in " \t":
+            index += 1
+        if index < len(body) and body[index] in _OPS:
+            return True
+    return False
+
+
+def _formula_cells(workbook_path: Path) -> dict[str, Cell]:
+    book = load_workbook(workbook_path)
+    cells: dict[str, Cell] = {}
+    for sheet in book.worksheets:
+        for row in sheet.iter_rows():
+            for cell in row:
+                if isinstance(cell.value, str) and cell.value.startswith("="):
+                    cells[f"{sheet.title}!{cell.coordinate}"] = cell
+    return cells
+
+
+def test_fee_replay_workbook_agrees_with_python(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    assert fee_replay.run(Namespace(fund_dir=DATA, out=out)) == 0
+    payload = json.loads((out / "fee-replay.json").read_text(encoding="utf-8"))
+    workbook_path = out / "fee-replay.xlsx"
+    formula_cells = _formula_cells(workbook_path)
+
+    model = formulas.ExcelModel().loads(str(workbook_path)).finish()
+    solution = model.calculate()
+
+    for class_index, sheet_name in enumerate(("A", "B")):
+        class_payload = payload["classes"][class_index]
+        for month_index, month_row in enumerate(class_payload["monthly"]):
+            row = 8 + month_index
+            key = f"'[fee-replay.xlsx]{sheet_name}'!J{row}"
+            assert key in solution
+            assert f"{sheet_name}!J{row}" in formula_cells
+            _assert_close(_scalar(solution[key]), month_row["net_nav"])
+
+    summary_rows = {
+        "total_management_fee": 2,
+        "total_incentive_fee": 3,
+        "ending_net_nav": 4,
+        "annualized_gross_return": 5,
+        "annualized_net_return": 6,
+        "fee_drag": 7,
+        "gain_to_high_water_mark": 8,
+    }
+    for label, row in summary_rows.items():
+        key = f"'[fee-replay.xlsx]SUMMARY'!B{row}"
+        cell_key = f"summary!B{row}"
+        assert cell_key in formula_cells
+        _assert_close(_scalar(solution[key]), payload["classes"][0]["summary"][label])
+        assert str(formula_cells[cell_key].value).startswith("=")
+
+    terms = json.loads((DATA / "terms.json").read_text(encoding="utf-8"))
+    by_name = {item["name"]: item for item in terms["classes"]}
+    assert by_name["B"]["hurdle_rate"] > 0
+    assert by_name["B"]["high_water_mark"] is False
+    assert by_name["B"]["crystallisation_months"] != 12
+    net_navs = [row["net_nav"] for row in payload["classes"][0]["monthly"]]
+    peak = net_navs[0]
+    dipped = False
+    for value in net_navs[1:]:
+        if value < peak:
+            dipped = True
+            break
+        peak = max(peak, value)
+    assert dipped
+
+
+def test_fee_replay_workbook_needs_no_array_formulas(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    assert fee_replay.run(Namespace(fund_dir=DATA, out=out)) == 0
+    workbook_path = out / "fee-replay.xlsx"
+    for ref, cell in _formula_cells(workbook_path).items():
+        formula = str(cell.value)
+        assert not _formula_applies_operator_to_range(formula), ref
+
+
+def test_fee_replay_not_computed_without_gross(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fund = tmp_path / "fund"
+    fund.mkdir()
+    (fund / "returns.csv").write_text(
+        "month,net_return\n2024-01,0.01\n2024-02,0.02\n",
+        encoding="utf-8",
+    )
+    (fund / "terms.json").write_text(
+        json.dumps(
+            {
+                "classes": [
+                    {
+                        "name": "A",
+                        "management_fee_rate": 0.01,
+                        "performance_fee_rate": 0.1,
+                        "hurdle_rate": 0,
+                        "high_water_mark": True,
+                        "crystallisation_months": 12,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    code = fee_replay.run(Namespace(fund_dir=fund, out=out))
+    assert code == 2
+    assert "not computed:" in capsys.readouterr().out
+    assert not (out / "fee-replay.xlsx").exists()
+    assert not (out / "fee-replay.json").exists()
+
+
+def test_fee_replay_list_includes_command() -> None:
+    found = cli.discover_tools()
+    assert "fee-replay" in found
+    text = cli.format_tool_list(found)
+    assert "fee-replay:" in text
+
+
+def test_fee_replay_terms_validation(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="performance_fee_rate must be less than 1"):
+        fee_replay._validate_class(
+            {
+                "name": "A",
+                "management_fee_rate": 0,
+                "performance_fee_rate": 1.0,
+                "hurdle_rate": 0,
+                "high_water_mark": True,
+                "crystallisation_months": 12,
+            },
+            0,
+        )
+    with pytest.raises(ValueError, match="management_fee_rate must not be negative"):
+        fee_replay._validate_class(
+            {
+                "name": "A",
+                "management_fee_rate": -0.1,
+                "performance_fee_rate": 0.1,
+                "hurdle_rate": 0,
+                "high_water_mark": True,
+                "crystallisation_months": 12,
+            },
+            0,
+        )
+    too_many = tmp_path / "terms.json"
+    too_many.write_text(
+        json.dumps(
+            {
+                "classes": [
+                    {
+                        "name": "A",
+                        "management_fee_rate": 0,
+                        "performance_fee_rate": 0.1,
+                        "hurdle_rate": 0,
+                        "high_water_mark": True,
+                        "crystallisation_months": 12,
+                    },
+                    {
+                        "name": "B",
+                        "management_fee_rate": 0,
+                        "performance_fee_rate": 0.1,
+                        "hurdle_rate": 0,
+                        "high_water_mark": True,
+                        "crystallisation_months": 12,
+                    },
+                    {
+                        "name": "C",
+                        "management_fee_rate": 0,
+                        "performance_fee_rate": 0.1,
+                        "hurdle_rate": 0,
+                        "high_water_mark": True,
+                        "crystallisation_months": 12,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="at most two classes"):
+        fee_replay.load_terms(too_many)
+
+
+def test_fee_replay_rejects_duplicate_class_names(tmp_path: Path) -> None:
+    path = tmp_path / "terms.json"
+    path.write_text(
+        json.dumps(
+            {
+                "classes": [
+                    {
+                        "name": "Alpha",
+                        "management_fee_rate": 0,
+                        "performance_fee_rate": 0.1,
+                        "hurdle_rate": 0,
+                        "high_water_mark": True,
+                        "crystallisation_months": 12,
+                    },
+                    {
+                        "name": "alpha",
+                        "management_fee_rate": 0,
+                        "performance_fee_rate": 0.1,
+                        "hurdle_rate": 0,
+                        "high_water_mark": True,
+                        "crystallisation_months": 12,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(InputError, match="class 'alpha' name is duplicated"):
+        fee_replay.load_terms(path)
+
+
+def test_fee_replay_rejects_non_finite_terms(tmp_path: Path) -> None:
+    path = tmp_path / "terms.json"
+    path.write_text(
+        json.dumps(
+            {
+                "classes": [
+                    {
+                        "name": "A",
+                        "management_fee_rate": float("nan"),
+                        "performance_fee_rate": 0.1,
+                        "hurdle_rate": 0,
+                        "high_water_mark": True,
+                        "crystallisation_months": 12,
+                    }
+                ]
+            },
+            allow_nan=True,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(InputError, match="management_fee_rate must be a finite number"):
+        fee_replay.load_terms(path)
+
+
+def test_fee_replay_not_computed_non_positive_net_nav(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fund = tmp_path / "fund"
+    fund.mkdir()
+    returns = "month,gross_return\n2024-01,-1.0\n2024-02,0.0\n2024-03,0.0\n"
+    (fund / "returns.csv").write_text(returns, encoding="utf-8")
+    (fund / "terms.json").write_text(
+        json.dumps(
+            {
+                "classes": [
+                    {
+                        "name": "A",
+                        "management_fee_rate": 0.05,
+                        "performance_fee_rate": 0.2,
+                        "hurdle_rate": 0,
+                        "high_water_mark": True,
+                        "crystallisation_months": 1,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    code = fee_replay.run(Namespace(fund_dir=fund, out=out))
+    assert code == 2
+    captured = capsys.readouterr().out
+    assert "not computed:" in captured
+    assert "2024-01" in captured
+    assert not out.exists() or not (out / "fee-replay.json").exists()
+
+
+def test_fee_replay_not_computed_missing_inputs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fund = tmp_path / "fund"
+    fund.mkdir()
+    (fund / "returns.csv").write_text(
+        "month,gross_return\n2024-01,0.01\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    code = fee_replay.run(Namespace(fund_dir=fund, out=out))
+    assert code == 2
+    assert "not computed:" in capsys.readouterr().out
+    assert not (out / "fee-replay.xlsx").exists()
+
+    fund_b = tmp_path / "fund_b"
+    fund_b.mkdir()
+    (fund_b / "terms.json").write_text(
+        json.dumps(
+            {
+                "classes": [
+                    {
+                        "name": "A",
+                        "management_fee_rate": 0,
+                        "performance_fee_rate": 0.1,
+                        "hurdle_rate": 0,
+                        "high_water_mark": True,
+                        "crystallisation_months": 12,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_b = tmp_path / "out_b"
+    code = fee_replay.run(Namespace(fund_dir=fund_b, out=out_b))
+    assert code == 2
+    assert "not computed:" in capsys.readouterr().out
+    assert not (out_b / "fee-replay.xlsx").exists()
