@@ -18,6 +18,8 @@ SUMMARY = (
 )
 
 _NAME_PATTERN = re.compile(r"^[A-Za-z0-9 _-]+$")
+# The statistic is written to the workbook as a label, so it is validated like a name.
+_STATISTIC_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 _MAX_RULES = 20
 _MAX_CHANGED = 5
 _MIN_WINDOW = 2
@@ -132,10 +134,16 @@ def _require_finite(raw: Any, field: str) -> float:
 
 
 def _require_whole(raw: Any, field: str, minimum: int) -> int:
-    value = _require_finite(raw, field)
-    if not value.is_integer() or int(value) < minimum:
-        raise ConfigError(f"{field} must be a whole number of {minimum} or more")
-    return int(value)
+    message = f"{field} must be a whole number of {minimum} or more"
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ConfigError(message)
+    if isinstance(raw, float) and (not math.isfinite(raw) or not raw.is_integer()):
+        raise ConfigError(message)
+    # A JSON integer stays a Python int, so a 64-bit seed is used and recorded exactly.
+    value = int(raw)
+    if value < minimum:
+        raise ConfigError(message)
+    return value
 
 
 def _validate_name(raw: Any, field: str, seen: set[str]) -> str:
@@ -205,8 +213,10 @@ def validate_config(raw: Any) -> dict[str, Any]:
             raise ConfigError(f"rules[{idx}] must be an object")
         name = _validate_name(item.get("name"), f"rules[{idx}].name", seen_rules)
         statistic = item.get("statistic")
-        if not isinstance(statistic, str) or not statistic.strip():
-            raise ConfigError(f"rules[{idx}].statistic must be a non-empty string")
+        if not isinstance(statistic, str) or not _STATISTIC_PATTERN.fullmatch(statistic):
+            raise ConfigError(
+                f"rules[{idx}].statistic must be 1 to 40 letters, digits, hyphens or underscores"
+            )
         entry: dict[str, Any] = {"name": name, "statistic": statistic}
         if statistic == "mean" or "window_months" in item:
             if "window_months" not in item:
@@ -569,7 +579,13 @@ def run(args: Namespace) -> int:
     try:
         config = load_config(rules_path)
         payload = simulate(config)
-    except (FileNotFoundError, OSError, json.JSONDecodeError, ConfigError, NotComputedError) as exc:
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ConfigError,
+        NotComputedError,
+    ) as exc:
         print(f"not computed: {exc}")
         return 2
 

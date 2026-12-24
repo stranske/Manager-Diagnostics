@@ -480,3 +480,56 @@ def test_rule_calibrator_no_clear_paths_is_not_computed(tmp_path: Path) -> None:
         assert clear[4] == 1000
         assert clear[7] == "more than 24 months"
         assert clear[8] == "more than 24 months"
+
+
+def _example_config() -> dict[str, Any]:
+    return json.loads((INDEPENDENT_DIR / "rules.json").read_text(encoding="utf-8"))
+
+
+def test_rule_calibrator_keeps_a_64_bit_seed_exact() -> None:
+    config = _example_config()
+    config["seed"] = 9007199254740993
+    config["paths"] = 1000
+    assert rule_calibrator.validate_config(config)["seed"] == 9007199254740993
+    assert rule_calibrator.simulate(config)["seed"] == 9007199254740993
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("seed", -1),
+        ("seed", True),
+        ("seed", 1.5),
+        ("paths", True),
+        ("horizon_months", 12.5),
+    ],
+)
+def test_rule_calibrator_rejects_values_that_are_not_whole_numbers(field: str, value: Any) -> None:
+    config = _example_config()
+    config[field] = value
+    with pytest.raises(rule_calibrator.ConfigError, match=field):
+        rule_calibrator.validate_config(config)
+
+
+@pytest.mark.parametrize("statistic", ["=1+1", "", "mean value", "x" * 41, 7, "a\tb"])
+def test_rule_calibrator_rejects_a_statistic_that_is_not_a_plain_label(statistic: Any) -> None:
+    config = _example_config()
+    config["rules"][0]["statistic"] = statistic
+    with pytest.raises(rule_calibrator.ConfigError, match="statistic"):
+        rule_calibrator.validate_config(config)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"{not json", json.dumps({"expected": {}}).encode("utf-16")],
+)
+def test_rule_calibrator_unreadable_rules_file_is_not_computed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], content: bytes
+) -> None:
+    fund = tmp_path / "fund"
+    fund.mkdir()
+    (fund / "rules.json").write_bytes(content)
+    out = tmp_path / "out"
+    assert cli.main(["rule-calibrator", "--fund-dir", str(fund), "--out", str(out)]) == 2
+    assert capsys.readouterr().out.startswith("not computed:")
+    assert not out.exists()
