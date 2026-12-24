@@ -35,6 +35,13 @@ _MIN_HAC_LAGS = 0
 _MAX_HAC_LAGS = 6
 _MAX_FACTORS = 4
 _MIN_SIDE_MONTHS = 6
+# A residual sum of squares this small beside the total is rounding, not a fit: returns carry at
+# most a few significant digits, so a real regression leaves far more than this.
+_EXACT_FIT_RATIO = 1e-20
+# The workbook inverts X'X, whose condition number is the square of X's. Above this bound its
+# inverse can lose the digits the comparison with Python relies on, or fail outright, while the
+# rank of X still looks full.
+_MAX_XTX_CONDITION = 1e10
 _INT_PATTERN = re.compile(r"^[+-]?\d+$")
 _NAME_PATTERN = re.compile(r"^[A-Za-z0-9 _-]{1,40}$")
 _STATS = ("coefficient", "classical_se", "newey_west_se", "se", "t", "p_value")
@@ -327,14 +334,49 @@ def _down_columns(data: AlphaCheckInputs) -> list[tuple[float, ...]]:
     return [*_plain_columns(data), tuple(min(v, 0.0) for v in data.same[data.market])]
 
 
-def _fit_or_refuse(data: AlphaCheckInputs, columns: Sequence[Sequence[float]], label: str) -> Any:
+def _is_exact_fit(fit: RegressionFit, y: Sequence[float]) -> bool:
+    """True when the regressors reproduce ``y`` to rounding, so no residual is left to measure."""
+    target = np.asarray(y, dtype=np.float64)
+    deviations = target - float(np.mean(target))
+    return fit.ssr <= _EXACT_FIT_RATIO * float(deviations @ deviations)
+
+
+def _exact_fit_reason(label: str) -> str:
+    return (
+        f"the regressors of the {label} regression reproduce net_return exactly, so there are "
+        "no residuals to estimate a standard error from"
+    )
+
+
+def _workbook_cannot_invert(x: Any) -> bool:
+    """True when X'X, the matrix the workbook inverts, is too close to singular to trust."""
+    condition = float(np.linalg.cond(x.T @ x))
+    return not math.isfinite(condition) or condition > _MAX_XTX_CONDITION
+
+
+def _near_dependent_reason(label: str) -> str:
+    return (
+        f"the regressors of the {label} regression are too nearly linearly dependent for the "
+        "workbook to invert (for example a factor that barely changes or two almost identical "
+        "factors)"
+    )
+
+
+def _fit_or_refuse(
+    data: AlphaCheckInputs, columns: Sequence[Sequence[float]], label: str
+) -> RegressionFit:
     x = np.column_stack([np.asarray(col, dtype=np.float64) for col in columns])
     if int(np.linalg.matrix_rank(x)) < x.shape[1]:
         raise NotComputedError(
             f"the regressors of the {label} regression are linearly dependent "
             "(for example a factor that never changes or two identical factors)"
         )
-    return regress(data.y, columns, data.hac_lags)
+    if _workbook_cannot_invert(x):
+        raise NotComputedError(_near_dependent_reason(label))
+    fit = regress(data.y, columns, data.hac_lags)
+    if _is_exact_fit(fit, data.y):
+        raise NotComputedError(_exact_fit_reason(label))
+    return fit
 
 
 def _entry(fit: RegressionFit, index: int, df: int, **extra: Any) -> dict[str, Any]:
@@ -440,7 +482,11 @@ def _down_market(data: AlphaCheckInputs) -> dict[str, Any]:
             "status": "not computed",
             "reason": "the regressors of the down-market regression are linearly dependent",
         }
+    if _workbook_cannot_invert(x):
+        return {"status": "not computed", "reason": _near_dependent_reason("down-market")}
     fit = regress(data.y, columns, data.hac_lags)
+    if _is_exact_fit(fit, data.y):
+        return {"status": "not computed", "reason": _exact_fit_reason("down-market")}
     n, k = len(data.y), len(columns)
     df = n - k
     difference = _entry(fit, k - 1, df)
@@ -771,6 +817,24 @@ def write_workbook(path: Path, data: AlphaCheckInputs, payload: dict[str, Any]) 
     book.save(path)
 
 
+def _publish(out_dir: Path, data: AlphaCheckInputs, payload: dict[str, Any]) -> None:
+    """Write both outputs, or neither: each is staged beside its final name, then moved in."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    finals = (out_dir / "alpha-check.xlsx", out_dir / "alpha-check.json")
+    for final in finals:
+        if final.is_dir():
+            raise IsADirectoryError(f"{final} is a folder, not a file")
+    staged = tuple(final.with_name(f".{final.name}.staging") for final in finals)
+    try:
+        write_workbook(staged[0], data, payload)
+        staged[1].write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        for source, final in zip(staged, finals, strict=True):
+            source.replace(final)
+    finally:
+        for source in staged:
+            source.unlink(missing_ok=True)
+
+
 def run(args: Namespace) -> int:
     """Execute the alpha check and return the process exit code."""
     fund_dir: Path = args.fund_dir
@@ -798,11 +862,7 @@ def run(args: Namespace) -> int:
         return 2
 
     try:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        write_workbook(out_dir / "alpha-check.xlsx", data, payload)
-        (out_dir / "alpha-check.json").write_text(
-            json.dumps(payload, indent=2) + "\n", encoding="utf-8"
-        )
+        _publish(out_dir, data, payload)
     except OSError as error:
         print(f"not computed: cannot write the output files: {error}")
         return 2

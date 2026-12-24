@@ -447,6 +447,61 @@ def test_alpha_check_not_computed(tmp_path: Path, capsys: pytest.CaptureFixture[
     assert blocked.read_text(encoding="utf-8") == "already here"
 
 
+def test_alpha_check_refuses_an_exact_fit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A fund the factors reproduce exactly has no residuals: every figure would be rounding."""
+    exact = _copy_example(tmp_path / "exact")
+    factor_lines = (exact / "factors.csv").read_text(encoding="utf-8").splitlines()
+    window = factor_lines[-60:]
+    rebuilt = ["month,net_return"] + [",".join(line.split(",")[:2]) for line in window]
+    (exact / "returns.csv").write_text("\n".join(rebuilt) + "\n", encoding="utf-8")
+    output = _expect_not_computed(capsys, exact, tmp_path / "o1")
+    assert "exactly" in output
+    assert "plain" in output
+
+
+def test_alpha_check_refuses_a_factor_the_workbook_cannot_invert(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A factor that barely varies keeps full rank in X but makes the workbook's X'X singular."""
+    near = _copy_example(tmp_path / "near")
+    lines = (near / "factors.csv").read_text(encoding="utf-8").splitlines()
+    step = 2.0**-30
+    rebuilt = ["month,Equity,Flat"] + [
+        f"{line.split(',')[0]},{line.split(',')[1]},"
+        f"{0.125 + (step if float(line.split(',')[2]) > 0 else -step)!r}"
+        for line in lines[1:]
+    ]
+    (near / "factors.csv").write_text("\n".join(rebuilt) + "\n", encoding="utf-8")
+    output = _expect_not_computed(capsys, near, tmp_path / "o1")
+    assert "nearly" in output
+    assert "plain" in output
+
+
+def test_alpha_check_leaves_no_half_written_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """When the second output cannot be written, the first is not left behind."""
+    out_dir = tmp_path / "out"
+    (out_dir / "alpha-check.json").mkdir(parents=True)
+    code = _run(DATA_DIR, out_dir)
+    assert code == 2
+    assert capsys.readouterr().out.startswith("not computed: cannot write the output files")
+    assert sorted(path.name for path in out_dir.iterdir()) == ["alpha-check.json"]
+
+    # A good pair already in place survives a later run that cannot publish.
+    good = tmp_path / "good"
+    assert _run(DATA_DIR, good) == 0
+    before = (good / "alpha-check.json").read_bytes()
+    (good / "alpha-check.xlsx").unlink()
+    (good / "alpha-check.xlsx").mkdir()
+    capsys.readouterr()
+    assert _run(DATA_DIR, good, "--window", "48") == 2
+    assert (good / "alpha-check.json").read_bytes() == before
+    assert sorted(path.name for path in good.iterdir()) == ["alpha-check.json", "alpha-check.xlsx"]
+
+
 def test_alpha_check_other_refusals(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     # Wrongly encoded input files.
     for target in ("returns.csv", "factors.csv"):

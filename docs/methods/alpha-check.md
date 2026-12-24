@@ -70,10 +70,13 @@ when an input file is missing, wrongly encoded or breaks the monthly format; `re
 factor has no value in a window month or in one of the `--lags` months before the window (the
 message names the column and month, and for a month before the window says that a smaller
 `--window` or earlier months in `factors.csv` would fix it); the fund's returns do not vary; the
-regressors of the plain or the lagged regression are linearly dependent; `factors.csv` has more
+regressors of the plain or the lagged regression are linearly dependent, are so nearly
+dependent that the workbook could not invert `X'X` (condition number above 1e10), or reproduce
+`net_return` exactly so that no residual is left; `factors.csv` has more
 than four factors or an unsafe or repeated column name; an option is out of range or not a whole
 number (including one too long to convert); `--market` names no column; or the output folder
-cannot be written.
+cannot be written. The two output files are written as a pair: when either cannot be written,
+neither is left behind and an earlier pair stays as it was.
 
 When the market factor has fewer than 6 months below zero or fewer than 6 at or above zero in the
 window, the down-market regression is `not computed`: both outputs are still written for the
