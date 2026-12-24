@@ -12,9 +12,9 @@
       "name": "B",
       "management_fee_rate": 0.018,
       "performance_fee_rate": 0.15,
-      "hurdle_rate": 0.0,
-      "high_water_mark": true,
-      "crystallisation_months": 12
+      "hurdle_rate": 0.06,
+      "high_water_mark": false,
+      "crystallisation_months": 3
     }
   ]
 }

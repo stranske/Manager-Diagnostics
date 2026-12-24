@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from argparse import Namespace
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from openpyxl import load_workbook
 from openpyxl.cell.cell import Cell
 
 from manager_diagnostics import cli
+from manager_diagnostics.inputs import InputError
 from manager_diagnostics.tools import fee_replay
 
 DATA = Path(__file__).parent / "data" / "fee_replay"
@@ -142,6 +144,37 @@ def test_fee_replay_vectors() -> None:
     _assert_close(rows[-1]["high_water_mark"] / rows[-1]["net_nav"] - 1, 0.076195)
 
 
+_RANGE_IN_FORMULA = re.compile(
+    r"(?:'[^']+'!)?\$?[A-Z]{1,3}\$?\d+:\$?[A-Z]{1,3}\$?\d+",
+    re.IGNORECASE,
+)
+_OPS = frozenset("+-*/^<>=")
+
+
+def _formula_applies_operator_to_range(formula: str) -> bool:
+    if not isinstance(formula, str) or not formula.startswith("="):
+        return False
+    body = formula[1:]
+    for match in _RANGE_IN_FORMULA.finditer(body):
+        start, end = match.start(), match.end()
+        index = start - 1
+        while index >= 0 and body[index] in " \t":
+            index -= 1
+        if index >= 0 and body[index] in _OPS:
+            return True
+        index = start - 1
+        while index >= 0 and (body[index].isdigit() or body[index] in "."):
+            index -= 1
+        if index >= 0 and body[index] in _OPS:
+            return True
+        index = end
+        while index < len(body) and body[index] in " \t":
+            index += 1
+        if index < len(body) and body[index] in _OPS:
+            return True
+    return False
+
+
 def _formula_cells(workbook_path: Path) -> dict[str, Cell]:
     book = load_workbook(workbook_path)
     cells: dict[str, Cell] = {}
@@ -187,6 +220,30 @@ def test_fee_replay_workbook_agrees_with_python(tmp_path: Path) -> None:
         assert cell_key in formula_cells
         _assert_close(_scalar(solution[key]), payload["classes"][0]["summary"][label])
         assert str(formula_cells[cell_key].value).startswith("=")
+
+    terms = json.loads((DATA / "terms.json").read_text(encoding="utf-8"))
+    by_name = {item["name"]: item for item in terms["classes"]}
+    assert by_name["B"]["hurdle_rate"] > 0
+    assert by_name["B"]["high_water_mark"] is False
+    assert by_name["B"]["crystallisation_months"] != 12
+    net_navs = [row["net_nav"] for row in payload["classes"][0]["monthly"]]
+    peak = net_navs[0]
+    dipped = False
+    for value in net_navs[1:]:
+        if value < peak:
+            dipped = True
+            break
+        peak = max(peak, value)
+    assert dipped
+
+
+def test_fee_replay_workbook_needs_no_array_formulas(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    assert fee_replay.run(Namespace(fund_dir=DATA, out=out)) == 0
+    workbook_path = out / "fee-replay.xlsx"
+    for ref, cell in _formula_cells(workbook_path).items():
+        formula = str(cell.value)
+        assert not _formula_applies_operator_to_range(formula), ref
 
 
 def test_fee_replay_not_computed_without_gross(
@@ -291,3 +348,132 @@ def test_fee_replay_terms_validation(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="at most two classes"):
         fee_replay.load_terms(too_many)
+
+
+def test_fee_replay_rejects_duplicate_class_names(tmp_path: Path) -> None:
+    path = tmp_path / "terms.json"
+    path.write_text(
+        json.dumps(
+            {
+                "classes": [
+                    {
+                        "name": "Alpha",
+                        "management_fee_rate": 0,
+                        "performance_fee_rate": 0.1,
+                        "hurdle_rate": 0,
+                        "high_water_mark": True,
+                        "crystallisation_months": 12,
+                    },
+                    {
+                        "name": "alpha",
+                        "management_fee_rate": 0,
+                        "performance_fee_rate": 0.1,
+                        "hurdle_rate": 0,
+                        "high_water_mark": True,
+                        "crystallisation_months": 12,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(InputError, match="class 'alpha' name is duplicated"):
+        fee_replay.load_terms(path)
+
+
+def test_fee_replay_rejects_non_finite_terms(tmp_path: Path) -> None:
+    path = tmp_path / "terms.json"
+    path.write_text(
+        json.dumps(
+            {
+                "classes": [
+                    {
+                        "name": "A",
+                        "management_fee_rate": float("nan"),
+                        "performance_fee_rate": 0.1,
+                        "hurdle_rate": 0,
+                        "high_water_mark": True,
+                        "crystallisation_months": 12,
+                    }
+                ]
+            },
+            allow_nan=True,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(InputError, match="management_fee_rate must be a finite number"):
+        fee_replay.load_terms(path)
+
+
+def test_fee_replay_not_computed_non_positive_net_nav(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fund = tmp_path / "fund"
+    fund.mkdir()
+    returns = "month,gross_return\n2024-01,-1.0\n2024-02,0.0\n2024-03,0.0\n"
+    (fund / "returns.csv").write_text(returns, encoding="utf-8")
+    (fund / "terms.json").write_text(
+        json.dumps(
+            {
+                "classes": [
+                    {
+                        "name": "A",
+                        "management_fee_rate": 0.05,
+                        "performance_fee_rate": 0.2,
+                        "hurdle_rate": 0,
+                        "high_water_mark": True,
+                        "crystallisation_months": 1,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    code = fee_replay.run(Namespace(fund_dir=fund, out=out))
+    assert code == 2
+    captured = capsys.readouterr().out
+    assert "not computed:" in captured
+    assert "2024-01" in captured
+    assert not out.exists() or not (out / "fee-replay.json").exists()
+
+
+def test_fee_replay_not_computed_missing_inputs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fund = tmp_path / "fund"
+    fund.mkdir()
+    (fund / "returns.csv").write_text(
+        "month,gross_return\n2024-01,0.01\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    code = fee_replay.run(Namespace(fund_dir=fund, out=out))
+    assert code == 2
+    assert "not computed:" in capsys.readouterr().out
+    assert not (out / "fee-replay.xlsx").exists()
+
+    fund_b = tmp_path / "fund_b"
+    fund_b.mkdir()
+    (fund_b / "terms.json").write_text(
+        json.dumps(
+            {
+                "classes": [
+                    {
+                        "name": "A",
+                        "management_fee_rate": 0,
+                        "performance_fee_rate": 0.1,
+                        "hurdle_rate": 0,
+                        "high_water_mark": True,
+                        "crystallisation_months": 12,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_b = tmp_path / "out_b"
+    code = fee_replay.run(Namespace(fund_dir=fund_b, out=out_b))
+    assert code == 2
+    assert "not computed:" in capsys.readouterr().out
+    assert not (out_b / "fee-replay.xlsx").exists()

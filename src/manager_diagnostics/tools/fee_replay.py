@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 from argparse import ArgumentParser, Namespace
 from pathlib import Path
 from typing import Any
@@ -24,6 +26,8 @@ TERMS_KEYS = (
     "high_water_mark",
     "crystallisation_months",
 )
+
+_CLASS_NAME = re.compile(r"^[A-Za-z0-9 _-]{1,20}$")
 
 
 def add_arguments(parser: ArgumentParser) -> None:
@@ -50,6 +54,11 @@ def _validate_class(raw: Any, index: int) -> dict[str, Any]:
     name = raw["name"]
     if not isinstance(name, str) or not name:
         raise ValueError(f"classes[{index}].name must be a non-empty string")
+    if not _CLASS_NAME.fullmatch(name):
+        raise InputError(
+            f"class {name!r} name must be 1 to 20 characters and contain only "
+            "letters, digits, spaces, hyphens, and underscores"
+        )
     terms: dict[str, Any] = {"name": name}
     for key in (
         "management_fee_rate",
@@ -59,9 +68,12 @@ def _validate_class(raw: Any, index: int) -> dict[str, Any]:
         value = raw[key]
         if not isinstance(value, (int, float)) or isinstance(value, bool):
             raise ValueError(f"classes[{index}].{key} must be a number")
-        if float(value) < 0:
+        number = float(value)
+        if not math.isfinite(number):
+            raise InputError(f"class {name!r} {key} must be a finite number")
+        if number < 0:
             raise ValueError(f"classes[{index}].{key} must not be negative")
-        terms[key] = float(value)
+        terms[key] = number
     if terms["performance_fee_rate"] >= 1:
         raise ValueError(f"classes[{index}].performance_fee_rate must be less than 1")
     hwm = raw["high_water_mark"]
@@ -71,9 +83,12 @@ def _validate_class(raw: Any, index: int) -> dict[str, Any]:
     cryst = raw["crystallisation_months"]
     if isinstance(cryst, bool) or not isinstance(cryst, (int, float)):
         raise ValueError(f"classes[{index}].crystallisation_months must be a positive whole number")
-    if float(cryst) != int(cryst) or int(cryst) < 1:
+    cryst_number = float(cryst)
+    if not math.isfinite(cryst_number):
+        raise InputError(f"class {name!r} crystallisation_months must be a finite number")
+    if cryst_number != int(cryst_number) or int(cryst_number) < 1:
         raise ValueError(f"classes[{index}].crystallisation_months must be a positive whole number")
-    terms["crystallisation_months"] = cryst
+    terms["crystallisation_months"] = int(cryst_number)
     return terms
 
 
@@ -86,7 +101,14 @@ def load_terms(path: Path) -> list[dict[str, Any]]:
         raise ValueError("terms.json must contain a non-empty classes array")
     if len(classes) > 2:
         raise ValueError("terms.json must contain at most two classes")
-    return [_validate_class(item, index) for index, item in enumerate(classes)]
+    parsed = [_validate_class(item, index) for index, item in enumerate(classes)]
+    seen: set[str] = set()
+    for terms in parsed:
+        key = terms["name"].casefold()
+        if key in seen:
+            raise InputError(f"class {terms['name']!r} name is duplicated")
+        seen.add(key)
+    return parsed
 
 
 def replay_fees(gross: list[float], terms: dict[str, Any]) -> list[dict[str, float]]:
@@ -211,6 +233,8 @@ def _write_class_sheet(
         "net_nav",
         "net_return",
         "months_since_crystallisation",
+        "gross_growth",
+        "net_growth",
     )
     for column, title in enumerate(headers, start=1):
         sheet.cell(row=6, column=column, value=title)
@@ -248,6 +272,8 @@ def _write_class_sheet(
             value=f"=H{row}-IF(MOD(ROW()-7,{refs['c']})=0,0,F{row})",
         )
         sheet.cell(row=row, column=11, value=f"=J{row}/J{row - 1}-1")
+        sheet.cell(row=row, column=13, value=f"=1+B{row}")
+        sheet.cell(row=row, column=14, value=f"=1+K{row}")
 
     _ = 7 + len(months)
 
@@ -277,7 +303,7 @@ def _summary_row(
             row=row,
             column=2,
             value=(
-                f"=((PRODUCT(1+'{class_sheet}'!B{first_data_row}:B{last_data_row}))^(12/{n_months}))-1"
+                f"=((PRODUCT('{class_sheet}'!M{first_data_row}:M{last_data_row}))^(12/{n_months}))-1"
             ),
         )
     elif label == "annualized_net_return":
@@ -285,7 +311,7 @@ def _summary_row(
             row=row,
             column=2,
             value=(
-                f"=((PRODUCT(1+'{class_sheet}'!K{first_data_row}:K{last_data_row}))^(12/{n_months}))-1"
+                f"=((PRODUCT('{class_sheet}'!N{first_data_row}:N{last_data_row}))^(12/{n_months}))-1"
             ),
         )
     elif label == "fee_drag":
@@ -393,7 +419,7 @@ def run(args: Namespace) -> int:
 
     try:
         table = read_monthly_csv(returns_path)
-    except InputError as error:
+    except (InputError, FileNotFoundError) as error:
         print(f"not computed: {error}")
         return 2
 
@@ -411,14 +437,23 @@ def run(args: Namespace) -> int:
 
     try:
         classes = load_terms(terms_path)
-    except (OSError, json.JSONDecodeError, ValueError) as error:
+    except (OSError, json.JSONDecodeError, ValueError, InputError) as error:
         print(f"not computed: {error}")
         return 2
+
+    payload = build_output(months, gross, classes)
+    for class_payload in payload["classes"]:
+        for month_row in class_payload["monthly"]:
+            if month_row["net_nav"] <= 0:
+                print(
+                    "not computed: net asset value after fees is not positive for month "
+                    f"{month_row['month']!r} (class {class_payload['name']!r})"
+                )
+                return 2
 
     out_dir.mkdir(parents=True, exist_ok=True)
     xlsx_path = out_dir / "fee-replay.xlsx"
     json_path = out_dir / "fee-replay.json"
-    payload = build_output(months, gross, classes)
     write_workbook(xlsx_path, months, gross, classes)
     json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return 0
