@@ -8,6 +8,7 @@ An empty cell means "no return reported for that month" and is read as ``None``.
 from __future__ import annotations
 
 import csv
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -87,8 +88,12 @@ def read_monthly_csv(path: Path, *, returns: bool = True) -> MonthlyTable:
             )
         previous = index
         months.append(label)
+        if len(row) - 1 > len(names):
+            raise InputError(
+                f"{path.name} row {number}: {len(row) - 1} values for {len(names)} columns"
+            )
         cells = row[1:] + [""] * (len(names) - len(row[1:]))
-        for name, cell in zip(names, cells, strict=False):
+        for name, cell in zip(names, cells, strict=True):
             values[name].append(_parse_cell(cell, path.name, number, name, returns))
     if not months:
         raise InputError(f"{path.name}: there are no data rows")
@@ -105,6 +110,8 @@ def _parse_cell(cell: str, file_name: str, row: int, column: str, returns: bool)
         raise InputError(
             f"{file_name} row {row}: {column} value {text!r} is not a number"
         ) from error
+    if not math.isfinite(value):
+        raise InputError(f"{file_name} row {row}: {column} value {text!r} is not a finite number")
     if returns and abs(value) > MAX_ABS_MONTHLY_RETURN:
         raise InputError(
             f"{file_name} row {row}: {column} value {text} looks like a percentage; "

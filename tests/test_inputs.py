@@ -60,6 +60,10 @@ def test_levels_are_read_when_returns_is_false(tmp_path: Path) -> None:
         ("month,r\n2024-02,0.01\n2024-01,0.02\n", "row 3: month 2024-01 does not follow"),
         ("month,r\n2024-01,abc\n", "row 2: r value 'abc' is not a number"),
         ("month,r\n2024-01,2.0\n", "row 2: r value 2.0 looks like a percentage"),
+        ("month,r\n2024-01,0.01,0.02\n", "row 2: 2 values for 1 columns"),
+        ("month,r\n2024-01,nan\n", "row 2: r value 'nan' is not a finite number"),
+        ("month,r\n2024-01,inf\n", "row 2: r value 'inf' is not a finite number"),
+        ("month,nav\n2024-01,-inf\n", "row 2: nav value '-inf' is not a finite number"),
     ],
 )
 def test_format_errors_name_the_file_and_row(tmp_path: Path, text: str, message: str) -> None:
