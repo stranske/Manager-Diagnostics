@@ -1,0 +1,40 @@
+{
+  "expected": {
+    "active_return": 0.03,
+    "tracking_error": 0.06,
+    "autocorrelation": 0.0
+  },
+  "changed": [
+    {
+      "name": "skill gone",
+      "active_return": 0.0
+    },
+    {
+      "name": "negative",
+      "active_return": -0.03
+    }
+  ],
+  "rules": [
+    {
+      "name": "36m below zero",
+      "statistic": "mean",
+      "window_months": 36,
+      "threshold": 0.0
+    },
+    {
+      "name": "12m below -3pct",
+      "statistic": "mean",
+      "window_months": 12,
+      "threshold": -0.03
+    },
+    {
+      "name": "60m below 1pct",
+      "statistic": "mean",
+      "window_months": 60,
+      "threshold": 0.01
+    }
+  ],
+  "horizon_months": 120,
+  "paths": 20000,
+  "seed": 20261224
+}
