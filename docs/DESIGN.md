@@ -75,6 +75,16 @@ and row when a file breaks the format.
   observations, and what was left out.
 - A tool that cannot compute a result says so and says why. It never prints a zero or a blank in
   place of "not computed".
+- Workbook formulas must give the same answer in any Excel from 2010 on, with no array entry: no
+  formula applies an arithmetic or comparison operator to a multi-cell range, except inside
+  `SUMPRODUCT` (`PRODUCT(1+B8:B43)` is refused; a helper column of `1+r` cells with
+  `PRODUCT(L8:L43)` over it is the pattern). Each tool has a test named
+  `test_<tool>_workbook_needs_no_array_formulas` that reads the written workbook with
+  `array_formulas` from `tests/workbook_rules.py` and fails on such a formula. The check that recalculates the workbook does not catch
+  this, because the recalculation library evaluates array expressions that older Excel does not.
+- Sheet names come from the tool, never from input text. A name read from an input file is
+  validated (letters, digits, spaces, hyphens, underscores; unique ignoring case) before it is
+  used as a label.
 
 ## Out of scope
 

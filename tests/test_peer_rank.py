@@ -19,6 +19,7 @@ from manager_diagnostics.tools.peer_rank import (
     quartile_for_percentile,
     resample_peer_rank,
 )
+from tests.workbook_rules import array_formulas
 
 DATA_DIR = Path(__file__).resolve().parent / "data" / "peer_rank"
 WORKED_DIR = DATA_DIR / "worked_example"
@@ -446,3 +447,20 @@ def test_peer_rank_validation_and_quartile_helpers(
     )
     assert code_missing_dir == 2
     assert "error:" in capsys.readouterr().err
+
+
+def test_peer_rank_workbook_needs_no_array_formulas(tmp_path: Path) -> None:
+    out_dir = tmp_path / "out"
+    exit_code = cli.main(
+        [
+            "peer-rank",
+            "--fund-dir",
+            str(WORKED_INCOMPLETE_DIR),
+            "--out",
+            str(out_dir),
+            "--window",
+            "6",
+        ]
+    )
+    assert exit_code == 0
+    assert array_formulas(out_dir / "peer-rank.xlsx") == []
