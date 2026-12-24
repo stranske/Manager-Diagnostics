@@ -461,6 +461,41 @@ def test_alpha_check_refuses_an_exact_fit(
     assert "plain" in output
 
 
+def test_alpha_check_exact_fit_in_the_lagged_or_down_market_regression(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An exact fit that only the lagged or only the down-market regression reaches."""
+    factor_lines = (DATA_DIR / "factors.csv").read_text(encoding="utf-8").splitlines()[1:]
+    months = [line.split(",")[0] for line in factor_lines]
+    equity = [float(line.split(",")[1]) for line in factor_lines]
+
+    # net_return equal to last month's Equity: the plain fit leaves residuals, the lagged does not.
+    lagged = _copy_example(tmp_path / "lagged")
+    rows = ["month,net_return"] + [f"{months[i]},{equity[i - 1]!r}" for i in range(2, 62)]
+    (lagged / "returns.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    output = _expect_not_computed(capsys, lagged, tmp_path / "o1")
+    assert "exactly" in output
+    assert "lagged" in output
+
+    # net_return equal to Equity plus half of its falls: only the down-market fit is exact.
+    down = _copy_example(tmp_path / "down")
+    rows = ["month,net_return"] + [
+        f"{months[i]},{equity[i] + 0.5 * min(equity[i], 0.0)!r}" for i in range(2, 62)
+    ]
+    (down / "returns.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    out_dir = tmp_path / "o2"
+    assert _run(down, out_dir) == 0
+    capsys.readouterr()
+    payload = _payload(out_dir)
+    assert payload["down_market"]["status"] == "not computed"
+    assert "exactly" in payload["down_market"]["reason"]
+    assert payload["plain"]["alpha"]["se"] > 0
+    book = openpyxl.load_workbook(out_dir / "alpha-check.xlsx")
+    assert "down" not in book.sheetnames
+    texts = [str(cell.value) for cell in book["summary"]["B"] if cell.value is not None]
+    assert any("not computed" in text and "exactly" in text for text in texts)
+
+
 def test_alpha_check_refuses_a_factor_the_workbook_cannot_invert(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
