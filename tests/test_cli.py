@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import sys
 import types
 from pathlib import Path
@@ -24,10 +25,7 @@ def tool_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> types.Modul
     monkeypatch.syspath_prepend(str(tmp_path))
     for loaded in [name for name in sys.modules if name.startswith("fake_tools")]:
         monkeypatch.delitem(sys.modules, loaded)
-    import fake_tools  # type: ignore[import-not-found]
-
-    package: types.ModuleType = fake_tools
-    return package
+    return importlib.import_module("fake_tools")
 
 
 GOOD_TOOL = """
