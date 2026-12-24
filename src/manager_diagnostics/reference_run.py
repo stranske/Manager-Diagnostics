@@ -1,4 +1,4 @@
-"""Deterministic reference-run entry point for my_project."""
+"""Deterministic reference-run entry point for manager_diagnostics."""
 
 from __future__ import annotations
 
@@ -9,14 +9,22 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from my_project import greet
-from my_project.boundary import (
+from manager_diagnostics.boundary import (
     build_artifact_entry,
     build_manifest,
     build_run_record,
     derive_run_id,
     sha256_file,
 )
+
+
+def greet(name: str) -> str:
+    """Return the placeholder payload of the template reference run.
+
+    The interop reference run still emits the template's greeting file. It moves to a real
+    tool's output once the first tool has merged.
+    """
+    return f"Hello, {name}!"
 
 
 def _default_input_path() -> Path:
@@ -84,7 +92,7 @@ def run_reference(output_dir: Path, *, input_path: Path | None = None) -> Path:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point: python -m my_project.reference_run <output_dir>."""
+    """CLI entry point: python -m manager_diagnostics.reference_run <output_dir>."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output_dir", type=Path, help="Output directory for run artifacts.")
     args = parser.parse_args(argv)

@@ -1,11 +1,11 @@
 {
   "schema_version": "interop-producer/v1",
-  "repo": "stranske/Template",
+  "repo": "stranske/Manager-Diagnostics",
   "reference_run": {
     "command": [
       "python",
       "-m",
-      "my_project.reference_run",
+      "manager_diagnostics.reference_run",
       "{output}"
     ],
     "timeout_seconds": 120

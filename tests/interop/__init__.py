@@ -1,1 +1,1 @@
-"""Interoperability reference-run tests for stranske/Template."""
+"""Interoperability reference-run tests for stranske/Manager-Diagnostics."""

@@ -7,10 +7,10 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from my_project import __version__
+from manager_diagnostics import __version__
 
-REPO = "stranske/Template"
-TOOL = "my-project-reference-run"
+REPO = "stranske/Manager-Diagnostics"
+TOOL = "manager-diagnostics-reference-run"
 GITHUB_ISSUE = "stranske/Workflows#2743"
 RUN_SCHEMA_VERSION = "run-contract/v1"
 MANIFEST_SCHEMA_VERSION = "artifact-manifest/v1"
