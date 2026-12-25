@@ -62,9 +62,18 @@ def variance_factor(window: int, rho: float) -> float:
         return 1.0
     if window == 1:
         return 1.0
-    # Use the direct sum formula to avoid catastrophic cancellation when rho is close to 1.
+    # For rho < 0, use the closed form to avoid catastrophic cancellation in the
+    # alternating sum. For rho >= 0, use the direct sum (numerically stable).
+    if rho < 0.0:
+        one_minus_rho = 1.0 - rho
+        one_minus_rho_sq = one_minus_rho * one_minus_rho
+        rho_power_window = rho**window
+        one_minus_rho_power_window = 1.0 - rho_power_window
+        numerator = window * one_minus_rho - one_minus_rho_power_window
+        return 1.0 + 2.0 * rho * numerator / (window * one_minus_rho_sq)
+    # For rho >= 0, use direct sum to avoid catastrophic cancellation when rho is close to 1.
     # variance_factor = 1 + 2 * sum_{k=1}^{window-1} (window - k) * rho^k / window
-    # This is numerically stable because we're adding positive terms (for rho > 0).
+    # This is numerically stable because we're adding positive terms.
     total = 0.0
     rho_power = rho
     for k in range(1, window):
