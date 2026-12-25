@@ -13,6 +13,7 @@ from openpyxl import Workbook
 from openpyxl.worksheet.worksheet import Worksheet
 
 from manager_diagnostics.inputs import InputError, read_monthly_csv
+from manager_diagnostics.outputs import publish_pair
 
 SUMMARY = (
     "Replays management and incentive fees month by month and compares up to two share classes."
@@ -451,9 +452,14 @@ def run(args: Namespace) -> int:
                 )
                 return 2
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    xlsx_path = out_dir / "fee-replay.xlsx"
-    json_path = out_dir / "fee-replay.json"
-    write_workbook(xlsx_path, months, gross, classes)
-    json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    try:
+        publish_pair(
+            out_dir,
+            "fee-replay",
+            lambda path: write_workbook(path, months, gross, classes),
+            payload,
+        )
+    except OSError as error:
+        print(f"not computed: cannot write the output files: {error}")
+        return 2
     return 0

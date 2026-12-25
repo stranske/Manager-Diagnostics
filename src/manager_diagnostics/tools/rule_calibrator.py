@@ -13,6 +13,8 @@ from typing import Any
 import numpy as np
 from openpyxl import Workbook
 
+from manager_diagnostics.outputs import publish_pair
+
 SUMMARY = (
     "Calibrates trailing active-return monitoring rules: expected firing rate and detection delay."
 )
@@ -589,10 +591,14 @@ def run(args: Namespace) -> int:
         print(f"not computed: {exc}")
         return 2
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    write_workbook(out_dir / "rule-calibrator.xlsx", config, payload)
-    (out_dir / "rule-calibrator.json").write_text(
-        json.dumps(payload, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    try:
+        publish_pair(
+            out_dir,
+            "rule-calibrator",
+            lambda path: write_workbook(path, config, payload),
+            payload,
+        )
+    except OSError as error:
+        print(f"not computed: cannot write the output files: {error}")
+        return 2
     return 0

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import csv
-import json
 import math
 import re
 from argparse import ArgumentParser, Namespace
@@ -20,6 +19,7 @@ from scipy.stats import f as f_dist
 from scipy.stats import t as t_dist
 
 from manager_diagnostics.inputs import InputError, MonthlyTable, month_index, read_monthly_csv
+from manager_diagnostics.outputs import publish_pair
 
 SUMMARY = (
     "Regresses monthly returns on factors with lagged betas, Newey-West standard errors "
@@ -817,24 +817,6 @@ def write_workbook(path: Path, data: AlphaCheckInputs, payload: dict[str, Any]) 
     book.save(path)
 
 
-def _publish(out_dir: Path, data: AlphaCheckInputs, payload: dict[str, Any]) -> None:
-    """Write both outputs, or neither: each is staged beside its final name, then moved in."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    finals = (out_dir / "alpha-check.xlsx", out_dir / "alpha-check.json")
-    for final in finals:
-        if final.is_dir():
-            raise IsADirectoryError(f"{final} is a folder, not a file")
-    staged = tuple(final.with_name(f".{final.name}.staging") for final in finals)
-    try:
-        write_workbook(staged[0], data, payload)
-        staged[1].write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        for source, final in zip(staged, finals, strict=True):
-            source.replace(final)
-    finally:
-        for source in staged:
-            source.unlink(missing_ok=True)
-
-
 def run(args: Namespace) -> int:
     """Execute the alpha check and return the process exit code."""
     fund_dir: Path = args.fund_dir
@@ -862,7 +844,12 @@ def run(args: Namespace) -> int:
         return 2
 
     try:
-        _publish(out_dir, data, payload)
+        publish_pair(
+            out_dir,
+            "alpha-check",
+            lambda path: write_workbook(path, data, payload),
+            payload,
+        )
     except OSError as error:
         print(f"not computed: cannot write the output files: {error}")
         return 2
