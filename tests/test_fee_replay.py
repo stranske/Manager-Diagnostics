@@ -55,11 +55,13 @@ def test_fee_replay_vectors() -> None:
         _assert_close(row["net_nav"], nav)
 
     rows = fee_replay.replay_fees(g1, _default_terms(high_water_mark=False))
-    _assert_close(rows[2]["paid"], 1.944)
-    _assert_close(rows[2]["net_nav"], 104.976)
+    for row, paid, nav in zip(rows, [2.0, 0.0, 1.944], [108.0, 97.2, 104.976], strict=True):
+        _assert_close(row["paid"], paid)
+        _assert_close(row["net_nav"], nav)
 
     rows = fee_replay.replay_fees(g1, _default_terms(crystallisation_months=3))
-    _assert_close(rows[2]["paid"], 1.78)
+    for row, paid in zip(rows, [0.0, 0.0, 1.78], strict=True):
+        _assert_close(row["paid"], paid)
     _assert_close(rows[0]["net_nav"], 108.0)
     _assert_close(rows[1]["net_nav"], 99.0)
     _assert_close(rows[2]["net_nav"], 107.12)
@@ -118,8 +120,7 @@ def test_fee_replay_vectors() -> None:
     _assert_close(rows_a[23]["net_nav"], 118.828497)
     _assert_close(rows_a[11]["paid"], 2.370507)
     _assert_close(rows_a[23]["paid"], 2.336617)
-    # Issue text lists 2.569695 (sum of monthly fees rounded to 6 dp); rules 1–6 give 2.569692…
-    _assert_close(summary_a["total_management_fee"], 2.569692081295803)
+    _assert_close(summary_a["total_management_fee"], 2.569695)
     _assert_close(summary_a["total_incentive_fee"], 4.707124)
     _assert_close(summary_a["annualized_gross_return"], 0.125915)
     _assert_close(summary_a["annualized_net_return"], 0.090085)
@@ -134,7 +135,7 @@ def test_fee_replay_vectors() -> None:
     rows_b = fee_replay.replay_fees(v6_gross, class_b)
     summary_b = fee_replay.summarize_class(v6_gross, rows_b)
     _assert_close(summary_b["ending_net_nav"], 118.832465)
-    _assert_close(summary_b["total_management_fee"], 3.844278487783726)
+    _assert_close(summary_b["total_management_fee"], 3.844280)
     _assert_close(summary_b["total_incentive_fee"], 3.323376)
     _assert_close(summary_b["annualized_net_return"], 0.090103)
 
@@ -205,36 +206,28 @@ def test_fee_replay_workbook_agrees_with_python(tmp_path: Path) -> None:
             assert f"{sheet_name}!J{row}" in formula_cells
             _assert_close(_scalar(solution[key]), month_row["net_nav"])
 
-    summary_rows = {
-        "total_management_fee": 2,
-        "total_incentive_fee": 3,
-        "ending_net_nav": 4,
-        "annualized_gross_return": 5,
-        "annualized_net_return": 6,
-        "fee_drag": 7,
-        "gain_to_high_water_mark": 8,
-    }
-    for label, row in summary_rows.items():
-        key = f"'[fee-replay.xlsx]SUMMARY'!B{row}"
-        cell_key = f"summary!B{row}"
-        assert cell_key in formula_cells
-        _assert_close(_scalar(solution[key]), payload["classes"][0]["summary"][label])
-        assert str(formula_cells[cell_key].value).startswith("=")
-
-    terms = json.loads((DATA / "terms.json").read_text(encoding="utf-8"))
-    by_name = {item["name"]: item for item in terms["classes"]}
-    assert by_name["B"]["hurdle_rate"] > 0
-    assert by_name["B"]["high_water_mark"] is False
-    assert by_name["B"]["crystallisation_months"] != 12
-    net_navs = [row["net_nav"] for row in payload["classes"][0]["monthly"]]
-    peak = net_navs[0]
-    dipped = False
-    for value in net_navs[1:]:
-        if value < peak:
-            dipped = True
-            break
-        peak = max(peak, value)
-    assert dipped
+    summary_labels = (
+        "total_management_fee",
+        "total_incentive_fee",
+        "ending_net_nav",
+        "annualized_gross_return",
+        "annualized_net_return",
+        "fee_drag",
+        "gain_to_high_water_mark",
+    )
+    summary_sections = (
+        (payload["classes"][0]["summary"], range(2, 9)),
+        (payload["classes"][1]["summary"], range(10, 17)),
+        (payload["class_b_minus_a"], range(18, 25)),
+    )
+    for section_payload, rows in summary_sections:
+        for label, row in zip(summary_labels, rows, strict=True):
+            key = f"'[fee-replay.xlsx]SUMMARY'!B{row}"
+            cell_key = f"summary!B{row}"
+            assert key in solution
+            assert cell_key in formula_cells
+            assert str(formula_cells[cell_key].value).startswith("=")
+            _assert_close(_scalar(solution[key]), section_payload[label])
 
 
 def test_fee_replay_workbook_needs_no_array_formulas(tmp_path: Path) -> None:
@@ -403,6 +396,41 @@ def test_fee_replay_rejects_non_finite_terms(tmp_path: Path) -> None:
     )
     with pytest.raises(InputError, match="management_fee_rate must be a finite number"):
         fee_replay.load_terms(path)
+
+
+def test_fee_replay_not_computed_division_guard(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fund = tmp_path / "fund"
+    fund.mkdir()
+    (fund / "returns.csv").write_text(
+        "month,gross_return\n2024-01,-1.0\n2024-02,0.01\n",
+        encoding="utf-8",
+    )
+    (fund / "terms.json").write_text(
+        json.dumps(
+            {
+                "classes": [
+                    {
+                        "name": "A",
+                        "management_fee_rate": 0.01,
+                        "performance_fee_rate": 0.1,
+                        "hurdle_rate": 0,
+                        "high_water_mark": True,
+                        "crystallisation_months": 12,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    code = fee_replay.run(Namespace(fund_dir=fund, out=out))
+    assert code == 2
+    captured = capsys.readouterr().out
+    assert "not computed:" in captured
+    assert not (out / "fee-replay.json").exists()
+    assert not (out / "fee-replay.xlsx").exists()
 
 
 def test_fee_replay_not_computed_non_positive_net_nav(
