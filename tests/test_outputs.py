@@ -63,6 +63,36 @@ def test_publish_pair_keeps_the_previous_pair_when_the_second_move_fails(tmp_pat
     _no_staging_files(out_dir, "pair")
 
 
+def test_publish_pair_leaves_no_workbook_when_second_move_fails_on_first_publish(
+    tmp_path: Path,
+) -> None:
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    def write_wb(path: Path) -> None:
+        path.write_bytes(b"new-workbook")
+
+    original_replace = Path.replace
+    move_count = 0
+
+    def failing_replace(self: Path, target: Path) -> Path:
+        nonlocal move_count
+        move_count += 1
+        if move_count == 2 and self.name.endswith(".staging"):
+            raise OSError("simulated second move failure")
+        return original_replace(self, target)
+
+    with (
+        patch.object(Path, "replace", failing_replace),
+        pytest.raises(OSError, match="simulated second move failure"),
+    ):
+        publish_pair(out_dir, "pair", write_wb, {"v": 1})
+
+    assert not (out_dir / "pair.xlsx").exists()
+    assert not (out_dir / "pair.json").exists()
+    _no_staging_files(out_dir, "pair")
+
+
 TOOL_WORKED_CASES: list[tuple[str, list[str], str, Path]] = [
     (
         "alpha-check",
