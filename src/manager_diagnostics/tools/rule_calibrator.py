@@ -19,7 +19,8 @@ SUMMARY = (
 
 _NAME_PATTERN = re.compile(r"^[A-Za-z0-9 _-]+$")
 # The statistic is written to the workbook as a label, so it is validated like a name.
-_STATISTIC_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+# Allow spaces, letters, digits, hyphens, and underscores, up to 40 characters.
+_STATISTIC_PATTERN = re.compile(r"^[A-Za-z0-9 _-]{1,40}$")
 _MAX_RULES = 20
 _MAX_CHANGED = 5
 _MIN_WINDOW = 2
@@ -59,9 +60,17 @@ def variance_factor(window: int, rho: float) -> float:
         raise ValueError(f"rho must be strictly between -1 and 1 (got {rho})")
     if rho == 0.0:
         return 1.0
-    numerator = 2.0 * rho * (window * (1.0 - rho) - (1.0 - rho**window))
-    denominator = window * (1.0 - rho) ** 2
-    return 1.0 + numerator / denominator
+    if window == 1:
+        return 1.0
+    # Use the direct sum formula to avoid catastrophic cancellation when rho is close to 1.
+    # variance_factor = 1 + 2 * sum_{k=1}^{window-1} (window - k) * rho^k / window
+    # This is numerically stable because we're adding positive terms (for rho > 0).
+    total = 0.0
+    rho_power = rho
+    for k in range(1, window):
+        total += float(window - k) * rho_power
+        rho_power *= rho
+    return 1.0 + 2.0 * total / float(window)
 
 
 def check_probability(
@@ -317,9 +326,17 @@ def simulate(config: dict[str, Any]) -> dict[str, Any]:
                 }
             )
 
+    # If there are no evaluated rules, we can still produce output with only not_evaluated entries
     if not evaluated_rules:
-        reasons = "; ".join(f"{item['rule']} ({item['reason']})" for item in not_evaluated)
-        raise NotComputedError(f"no rule can be evaluated: {reasons}")
+        # Return a minimal payload with no results, only not_evaluated entries
+        return {
+            "seed": seed,
+            "paths": paths,
+            "horizon_months": horizon,
+            "expected": dict(expected),
+            "not_evaluated": not_evaluated,
+            "results": [],
+        }
 
     burn_in = max(int(rule["window_months"]) for rule in evaluated_rules)
     total_months = burn_in + horizon
@@ -512,7 +529,9 @@ def write_workbook(path: Path, config: dict[str, Any], payload: dict[str, Any]) 
     censored_label = f"more than {horizon} months"
     ws_sim["A1"] = "Python calculation: not a formula"
     ws_sim["A2"] = "seed"
-    ws_sim["B2"] = payload["seed"]
+    # Write seed as a string to preserve exact integer value (Excel cannot represent
+    # large integers like 9007199254740993 exactly as floating-point)
+    ws_sim["B2"] = str(payload["seed"])
     ws_sim["A3"] = "paths"
     ws_sim["B3"] = payload["paths"]
     ws_sim["A4"] = "horizon_months"

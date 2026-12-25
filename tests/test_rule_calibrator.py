@@ -151,7 +151,9 @@ def test_rule_calibrator_workbook_agrees_with_python(tmp_path: Path) -> None:
         ws_summary = book["summary"]
         ws_sim = book["simulation"]
         assert ws_sim["A1"].value == "Python calculation: not a formula"
-        assert ws_sim["B2"].value == payload["seed"]
+        # Seed is written as a string to preserve exact integer value (issue #18)
+        assert ws_sim["B2"].value == str(payload["seed"])
+        assert int(ws_sim["B2"].value) == payload["seed"]
         assert ws_sim["B3"].value == payload["paths"]
         assert ws_sim["B4"].value == payload["horizon_months"]
 
@@ -267,6 +269,8 @@ def test_rule_calibrator_not_computed(tmp_path: Path, capsys: pytest.CaptureFixt
     assert "not computed:" in capsys.readouterr().out
     assert not out_missing.exists()
 
+    # When all rules have unsupported statistics, the CLI should still exit with code 0
+    # and write the outputs with only not_evaluated entries (issue #18)
     cfg = _base_config()
     cfg["rules"] = [{"name": "only ir", "statistic": "ir", "window_months": 36, "threshold": 0.5}]
     unsup_dir = tmp_path / "unsupported"
@@ -276,9 +280,17 @@ def test_rule_calibrator_not_computed(tmp_path: Path, capsys: pytest.CaptureFixt
     code_unsup = cli.main(
         ["rule-calibrator", "--fund-dir", str(unsup_dir), "--out", str(out_unsup)]
     )
-    assert code_unsup == 2
-    assert "not computed:" in capsys.readouterr().out
-    assert not out_unsup.exists()
+    assert code_unsup == 0  # Changed from 2 to 0 per issue #18
+    # Both outputs should be written
+    assert (out_unsup / "rule-calibrator.xlsx").exists()
+    assert (out_unsup / "rule-calibrator.json").exists()
+    # Check that the JSON reports the rule as not evaluated
+    payload = json.loads((out_unsup / "rule-calibrator.json").read_text(encoding="utf-8"))
+    assert len(payload["not_evaluated"]) == 1
+    assert payload["not_evaluated"][0]["rule"] == "only ir"
+    assert "ir" in payload["not_evaluated"][0]["reason"]
+    # No results since the rule is not evaluated
+    assert len(payload["results"]) == 0
 
 
 def test_cli_list_includes_rule_calibrator(capsys: pytest.CaptureFixture[str]) -> None:
@@ -511,12 +523,30 @@ def test_rule_calibrator_rejects_values_that_are_not_whole_numbers(field: str, v
         rule_calibrator.validate_config(config)
 
 
-@pytest.mark.parametrize("statistic", ["=1+1", "", "mean value", "x" * 41, 7, "a\tb"])
+@pytest.mark.parametrize(
+    "statistic",
+    [
+        "=1+1",  # contains formula
+        "",  # empty
+        "x" * 41,  # too long (>40 chars)
+        7,  # not a string
+        "a\tb",  # contains tab
+    ],
+)
 def test_rule_calibrator_rejects_a_statistic_that_is_not_a_plain_label(statistic: Any) -> None:
     config = _example_config()
     config["rules"][0]["statistic"] = statistic
     with pytest.raises(rule_calibrator.ConfigError, match="statistic"):
         rule_calibrator.validate_config(config)
+
+
+def test_rule_calibrator_accepts_statistic_with_spaces() -> None:
+    """Issue #18: statistics with spaces (like 'information ratio') should be accepted."""
+    config = _example_config()
+    config["rules"][0]["statistic"] = "information ratio"
+    # Should not raise an error
+    result = rule_calibrator.validate_config(config)
+    assert result["rules"][0]["statistic"] == "information ratio"
 
 
 @pytest.mark.parametrize(
@@ -533,3 +563,85 @@ def test_rule_calibrator_unreadable_rules_file_is_not_computed(
     assert cli.main(["rule-calibrator", "--fund-dir", str(fund), "--out", str(out)]) == 2
     assert capsys.readouterr().out.startswith("not computed:")
     assert not out.exists()
+
+
+def test_rule_calibrator_variance_factor_cancellation_fix() -> None:
+    """Issue #18: variance_factor(2, 1 - 2**-27) must return 1 + rho, not 1.0."""
+    rho = 1.0 - 2.0**-27
+    expected = 1.0 + rho
+    actual = variance_factor(2, rho)
+    assert actual == pytest.approx(expected, rel=1e-15), f"Expected {expected}, got {actual}"
+
+
+def test_rule_calibrator_handles_mixed_statistic_labels_with_whitespace(
+    tmp_path: Path,
+) -> None:
+    """Issue #18: CLI must process mixed rule file with 'information ratio' successfully."""
+    # Create a config with both supported and unsupported statistics
+    config = {
+        "expected": {"active_return": 0.03, "tracking_error": 0.06},
+        "rules": [
+            {"name": "36m mean", "statistic": "mean", "window_months": 36, "threshold": 0.0},
+            {
+                "name": "36m ir below half",
+                "statistic": "information ratio",
+                "window_months": 36,
+                "threshold": 0.5,
+            },
+        ],
+        "horizon_months": 120,
+        "paths": 1000,
+        "seed": 42,
+    }
+    fund = tmp_path / "fund"
+    fund.mkdir()
+    (fund / "rules.json").write_text(json.dumps(config), encoding="utf-8")
+    out_dir = tmp_path / "out"
+
+    # Should exit with code 0 and write both outputs
+    code = cli.main(["rule-calibrator", "--fund-dir", str(fund), "--out", str(out_dir)])
+    assert code == 0, "CLI should exit with code 0 for mixed rule file"
+    assert (out_dir / "rule-calibrator.xlsx").exists()
+    assert (out_dir / "rule-calibrator.json").exists()
+
+    # Check that the JSON reports the unsupported rule as not evaluated
+    payload = json.loads((out_dir / "rule-calibrator.json").read_text(encoding="utf-8"))
+    assert len(payload["not_evaluated"]) == 1
+    assert payload["not_evaluated"][0]["rule"] == "36m ir below half"
+    assert "information ratio" in payload["not_evaluated"][0]["reason"]
+    # Should still have results for the supported rule
+    assert len(payload["results"]) == 1  # Only the mean rule
+    assert payload["results"][0]["rule"] == "36m mean"
+
+
+def test_rule_calibrator_workbook_preserves_exact_seed(tmp_path: Path) -> None:
+    """Issue #18: Workbook must preserve exact seed 9007199254740993."""
+    large_seed = 9007199254740993
+    config = {
+        "expected": {"active_return": 0.03, "tracking_error": 0.06},
+        "rules": [{"name": "test", "statistic": "mean", "window_months": 12, "threshold": 0.0}],
+        "horizon_months": 24,
+        "paths": 1000,
+        "seed": large_seed,
+    }
+    fund = tmp_path / "fund"
+    fund.mkdir()
+    (fund / "rules.json").write_text(json.dumps(config), encoding="utf-8")
+    out_dir = tmp_path / "out"
+
+    code = cli.main(["rule-calibrator", "--fund-dir", str(fund), "--out", str(out_dir)])
+    assert code == 0
+
+    # Check JSON has the exact seed
+    payload = json.loads((out_dir / "rule-calibrator.json").read_text(encoding="utf-8"))
+    assert payload["seed"] == large_seed
+
+    # Check workbook preserves the seed
+    # The seed is written as a string in B2 to preserve exact value
+    book = openpyxl.load_workbook(out_dir / "rule-calibrator.xlsx", data_only=True)
+    ws_sim = book["simulation"]
+    seed_cell = ws_sim["B2"].value
+    # The cell value should be the string representation of the seed
+    assert seed_cell == str(large_seed), f"Expected '{large_seed}', got {seed_cell!r}"
+    # Convert back to int to verify it matches
+    assert int(seed_cell) == large_seed
