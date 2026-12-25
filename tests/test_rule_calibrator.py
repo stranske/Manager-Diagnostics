@@ -181,6 +181,35 @@ def test_rule_calibrator_workbook_agrees_with_python(tmp_path: Path) -> None:
             assert ws_sim.cell(row=sim_row, column=9).value == expected_p90
 
 
+def test_rule_calibrator_two_month_workbook_agrees_with_python(tmp_path: Path) -> None:
+    rho = 1 - 2**-27
+    config = {
+        "expected": {"active_return": 0.03, "tracking_error": 0.06, "autocorrelation": rho},
+        "rules": [
+            {"name": "2m below zero", "statistic": "mean", "window_months": 2, "threshold": 0.0}
+        ],
+        "horizon_months": 12,
+        "paths": 1000,
+        "seed": 7,
+    }
+    fund = tmp_path / "fund"
+    fund.mkdir()
+    (fund / "rules.json").write_text(json.dumps(config), encoding="utf-8")
+    out_dir = tmp_path / "out"
+    assert cli.main(["rule-calibrator", "--fund-dir", str(fund), "--out", str(out_dir)]) == 0
+
+    xlsx_path = out_dir / "rule-calibrator.xlsx"
+    model = formulas.ExcelModel().loads(str(xlsx_path)).finish()
+    solution = model.calculate()
+    prefix = f"'[{xlsx_path.name}]SUMMARY'!"
+    expected_vf = variance_factor(2, rho)
+    expected_prob = check_probability(0.03, 0.06, rho, 2, 0.0)
+    assert expected_vf == 1 + rho
+    assert _extract_scalar(solution[f"{prefix}G2"]) == pytest.approx(expected_vf, abs=TOL)
+    assert _extract_scalar(solution[f"{prefix}I2"]) == pytest.approx(expected_prob, abs=TOL)
+    assert _extract_scalar(solution[f"{prefix}J2"]) == pytest.approx(120 * expected_prob, abs=TOL)
+
+
 def test_rule_calibrator_workbook_needs_no_array_formulas(tmp_path: Path) -> None:
     for name, folder in (("independent", INDEPENDENT_DIR), ("autocorrelated", AUTOCORRELATED_DIR)):
         out_dir = tmp_path / name
