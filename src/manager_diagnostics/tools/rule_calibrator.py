@@ -504,21 +504,27 @@ def write_workbook(path: Path, config: dict[str, Any], payload: dict[str, Any]) 
     for record in payload["results"]:
         r_idx = rule_rows[record["rule"]]
         sc_idx = scenario_rows[record["scenario"]]
+        window = record.get("window_months", 12)
         ws_summary.cell(row=s_row, column=1, value=record["rule"])
         ws_summary.cell(row=s_row, column=2, value=record["scenario"])
         ws_summary.cell(row=s_row, column=3, value=f"=inputs!C{r_idx}")
         ws_summary.cell(row=s_row, column=4, value=f"=inputs!D{r_idx}")
         ws_summary.cell(row=s_row, column=5, value=f"=inputs!B{sc_idx}/12")
         ws_summary.cell(row=s_row, column=6, value="=inputs!$B$3/SQRT(12)")
-        ws_summary.cell(
-            row=s_row,
-            column=7,
-            value=(
+        # Build variance factor formula. Use simplified direct sum for window=2
+        # to avoid cancellation when rho is close to 1. For other windows, use
+        # closed form which is stable for rho < 0 and acceptable for rho >= 0.
+        if window == 2:
+            # vf = 1 + rho for window=2 (direct sum: 1 + 2*(1*rho)/2 = 1+rho)
+            vf_formula = f"=IF(inputs!$B$4=0,1,1+inputs!$B$4)"
+        else:
+            # Closed form for general window: 1 + 2*rho*(window*(1-rho) - (1-rho^window)) / (window*(1-rho)^2)
+            vf_formula = (
                 f"=IF(inputs!$B$4=0,1,1+2*inputs!$B$4*"
                 f"(C{s_row}*(1-inputs!$B$4)-(1-inputs!$B$4^C{s_row}))/"
                 f"(C{s_row}*(1-inputs!$B$4)^2))"
-            ),
-        )
+            )
+        ws_summary.cell(row=s_row, column=7, value=vf_formula)
         ws_summary.cell(
             row=s_row,
             column=8,
