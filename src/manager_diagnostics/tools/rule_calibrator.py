@@ -516,7 +516,7 @@ def write_workbook(path: Path, config: dict[str, Any], payload: dict[str, Any]) 
         # closed form which is stable for rho < 0 and acceptable for rho >= 0.
         if window == 2:
             # vf = 1 + rho for window=2 (direct sum: 1 + 2*(1*rho)/2 = 1+rho)
-            vf_formula = f"=IF(inputs!$B$4=0,1,1+inputs!$B$4)"
+            vf_formula = "=IF(inputs!$B$4=0,1,1+inputs!$B$4)"
         else:
             # Closed form for general window: 1 + 2*rho*(window*(1-rho) - (1-rho^window)) / (window*(1-rho)^2)
             vf_formula = (
