@@ -24,17 +24,25 @@ def _no_staging_files(out_dir: Path, stem: str) -> None:
     assert staging == []
 
 
-def test_publish_pair_refuses_a_final_name_that_is_a_directory(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "blocked_name",
+    ["pair.json", "pair.xlsx"],
+)
+def test_publish_pair_refuses_a_final_name_that_is_a_directory(
+    tmp_path: Path, blocked_name: str
+) -> None:
     out_dir = tmp_path / "out"
-    (out_dir / "pair.json").mkdir(parents=True)
+    (out_dir / blocked_name).mkdir(parents=True)
 
     def write_workbook(path: Path) -> None:
         path.write_bytes(b"wb")
 
-    with pytest.raises(OSError, match="pair.json is a folder"):
+    with pytest.raises(OSError, match=f"{blocked_name} is a folder"):
         publish_pair(out_dir, "pair", write_workbook, {"v": 1})
 
-    assert not (out_dir / "pair.xlsx").exists()
+    assert not (out_dir / "pair.xlsx").is_file()
+    assert not (out_dir / "pair.json").is_file()
+    assert (out_dir / blocked_name).is_dir()
     _no_staging_files(out_dir, "pair")
 
 
