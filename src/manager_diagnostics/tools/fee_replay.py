@@ -6,6 +6,7 @@ import json
 import math
 import re
 from argparse import ArgumentParser, Namespace
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,15 @@ TERMS_KEYS = (
 )
 
 _CLASS_NAME = re.compile(r"^[A-Za-z0-9 _-]{1,20}$")
+
+
+class FeeReplayNotComputedError(Exception):
+    """Raised when replay would divide by a non-positive net asset value."""
+
+    def __init__(self, month_index: int, class_name: str | None = None) -> None:
+        self.month_index = month_index
+        self.class_name = class_name
+        super().__init__(month_index, class_name)
 
 
 def add_arguments(parser: ArgumentParser) -> None:
@@ -146,6 +156,8 @@ def replay_fees(gross: list[float], terms: dict[str, Any]) -> list[dict[str, flo
             paid = 0.0
 
         net_nav = nav - accrual
+        if previous_net <= 0 or nav <= 0:
+            raise FeeReplayNotComputedError(month_index)
         net_return = net_nav / previous_net - 1.0
         previous_net = net_nav
 
@@ -175,8 +187,14 @@ def annualized_return(returns: list[float]) -> float:
     return float(product ** (12.0 / len(returns)) - 1.0)
 
 
+def _round_half_up(value: float, places: int) -> float:
+    """Round like Excel's ROUND (ties away from zero), not Python's ties-to-even."""
+    quantum = Decimal(1).scaleb(-places)
+    return float(Decimal(repr(value)).quantize(quantum, rounding=ROUND_HALF_UP))
+
+
 def summarize_class(gross: list[float], rows: list[dict[str, float]]) -> dict[str, float]:
-    total_management = sum(row["management_fee"] for row in rows)
+    total_management = sum(_round_half_up(row["management_fee"], 6) for row in rows)
     total_incentive = sum(row["paid"] for row in rows)
     ending_net = rows[-1]["net_nav"]
     ending_hwm = rows[-1]["high_water_mark"]
@@ -291,7 +309,9 @@ def _summary_row(
     n_months = last_data_row - first_data_row + 1
     if label == "total_management_fee":
         sheet.cell(
-            row=row, column=2, value=f"=SUM('{class_sheet}'!D{first_data_row}:D{last_data_row})"
+            row=row,
+            column=2,
+            value=(f"=SUMPRODUCT(ROUND('{class_sheet}'!" f"D{first_data_row}:D{last_data_row},6))"),
         )
     elif label == "total_incentive_fee":
         sheet.cell(
@@ -385,7 +405,10 @@ def build_output(
     class_outputs: list[dict[str, Any]] = []
     summary_rows: list[dict[str, float]] = []
     for terms in classes:
-        monthly = replay_fees(gross, terms)
+        try:
+            monthly = replay_fees(gross, terms)
+        except FeeReplayNotComputedError as error:
+            raise FeeReplayNotComputedError(error.month_index, str(terms["name"])) from error
         summary = summarize_class(gross, monthly)
         class_outputs.append(
             {
@@ -442,7 +465,17 @@ def run(args: Namespace) -> int:
         print(f"not computed: {error}")
         return 2
 
-    payload = build_output(months, gross, classes)
+    try:
+        payload = build_output(months, gross, classes)
+    except FeeReplayNotComputedError as error:
+        label = months[error.month_index - 1]
+        class_name = error.class_name or "?"
+        print(
+            "not computed: net asset value after fees is not positive for month "
+            f"{label!r} (class {class_name!r})"
+        )
+        return 2
+
     for class_payload in payload["classes"]:
         for month_row in class_payload["monthly"]:
             if month_row["net_nav"] <= 0:
