@@ -298,8 +298,7 @@ def test_rule_calibrator_not_computed(tmp_path: Path, capsys: pytest.CaptureFixt
     assert "not computed:" in capsys.readouterr().out
     assert not out_missing.exists()
 
-    # When all rules have unsupported statistics, the CLI should still exit with code 0
-    # and write the outputs with only not_evaluated entries (issue #18)
+    # When all rules have unsupported statistics, exit code 2, no output files
     cfg = _base_config()
     cfg["rules"] = [{"name": "only ir", "statistic": "ir", "window_months": 36, "threshold": 0.5}]
     unsup_dir = tmp_path / "unsupported"
@@ -309,17 +308,9 @@ def test_rule_calibrator_not_computed(tmp_path: Path, capsys: pytest.CaptureFixt
     code_unsup = cli.main(
         ["rule-calibrator", "--fund-dir", str(unsup_dir), "--out", str(out_unsup)]
     )
-    assert code_unsup == 0  # Changed from 2 to 0 per issue #18
-    # Both outputs should be written
-    assert (out_unsup / "rule-calibrator.xlsx").exists()
-    assert (out_unsup / "rule-calibrator.json").exists()
-    # Check that the JSON reports the rule as not evaluated
-    payload = json.loads((out_unsup / "rule-calibrator.json").read_text(encoding="utf-8"))
-    assert len(payload["not_evaluated"]) == 1
-    assert payload["not_evaluated"][0]["rule"] == "only ir"
-    assert "ir" in payload["not_evaluated"][0]["reason"]
-    # No results since the rule is not evaluated
-    assert len(payload["results"]) == 0
+    assert code_unsup == 2
+    assert "not computed:" in capsys.readouterr().out
+    assert not out_unsup.exists()
 
 
 def test_cli_list_includes_rule_calibrator(capsys: pytest.CaptureFixture[str]) -> None:
@@ -674,3 +665,36 @@ def test_rule_calibrator_workbook_preserves_exact_seed(tmp_path: Path) -> None:
     assert seed_cell == str(large_seed), f"Expected '{large_seed}', got {seed_cell!r}"
     # Convert back to int to verify it matches
     assert int(seed_cell) == large_seed
+
+
+def test_rule_calibrator_variance_factor_extreme_negative_rho() -> None:
+    """Regression: variance_factor(w, rho) > 0 and check_probability succeeds for extreme negative rho."""
+    import math
+
+    # Test extreme negative rho values
+    extreme_rhos = [
+        math.nextafter(-1.0, 0.0),  # Very close to -1 from above
+        -1.0 + 2.0**-10,
+        -1.0 + 2.0**-20,
+        -1.0 + 2.0**-30,
+        -1.0 + 2.0**-40,
+        -1.0 + 2.0**-50,
+    ]
+
+    # Test various windows: odd and even, small and large
+    windows = [2, 3, 4, 5, 10, 15, 20, 25, 30, 40, 50, 60, 1000]
+
+    for rho in extreme_rhos:
+        for window in windows:
+            # variance_factor must be positive for all valid inputs
+            vf = variance_factor(window, rho)
+            assert vf > 0.0, f"variance_factor({window}, {rho}) = {vf} must be positive"
+
+            # check_probability must not raise ValueError or ZeroDivisionError
+            try:
+                prob = check_probability(0.03, 0.06, rho, window, 0.0)
+                assert 0.0 <= prob <= 1.0, f"check_probability returned {prob}, expected [0, 1]"
+            except (ValueError, ZeroDivisionError) as exc:
+                pytest.fail(
+                    f"check_probability({0.03}, {0.06}, {rho}, {window}, {0.0}) raised {exc}"
+                )

@@ -233,7 +233,7 @@ def validate_config(raw: Any) -> dict[str, Any]:
         statistic = item.get("statistic")
         if not isinstance(statistic, str) or not _STATISTIC_PATTERN.fullmatch(statistic):
             raise ConfigError(
-                f"rules[{idx}].statistic must be 1 to 40 letters, digits, hyphens or underscores"
+                f"rules[{idx}].statistic must be 1 to 40 letters, digits, spaces, hyphens or underscores"
             )
         entry: dict[str, Any] = {"name": name, "statistic": statistic}
         if statistic == "mean" or "window_months" in item:
@@ -335,17 +335,10 @@ def simulate(config: dict[str, Any]) -> dict[str, Any]:
                 }
             )
 
-    # If there are no evaluated rules, we can still produce output with only not_evaluated entries
+    # If there are no evaluated rules, raise NotComputedError
     if not evaluated_rules:
-        # Return a minimal payload with no results, only not_evaluated entries
-        return {
-            "seed": seed,
-            "paths": paths,
-            "horizon_months": horizon,
-            "expected": dict(expected),
-            "not_evaluated": not_evaluated,
-            "results": [],
-        }
+        reasons = "; ".join(f"{item['rule']} ({item['reason']})" for item in not_evaluated)
+        raise NotComputedError(f"no rule can be evaluated: {reasons}")
 
     burn_in = max(int(rule["window_months"]) for rule in evaluated_rules)
     total_months = burn_in + horizon
