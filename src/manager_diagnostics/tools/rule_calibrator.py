@@ -24,6 +24,7 @@ _STATISTIC_PATTERN = re.compile(r"^[A-Za-z0-9 _-]{1,40}$")
 _MAX_RULES = 20
 _MAX_CHANGED = 5
 _MIN_WINDOW = 2
+_MAX_EXCEL_FORMULA_CHARS = 8192
 _MIN_HORIZON = 12
 _MIN_PATHS = 1000
 
@@ -467,11 +468,13 @@ def write_workbook(path: Path, config: dict[str, Any], payload: dict[str, Any]) 
     ws_in.cell(row=row, column=4, value="threshold")
     row += 1
     rule_rows: dict[str, int] = {}
+    rule_windows: dict[str, int] = {}
     for rule in config["rules"]:
         ws_in.cell(row=row, column=1, value=rule["name"])
         ws_in.cell(row=row, column=2, value=rule["statistic"])
         if "window_months" in rule:
             ws_in.cell(row=row, column=3, value=rule["window_months"])
+            rule_windows[str(rule["name"])] = int(rule["window_months"])
         if "threshold" in rule:
             ws_in.cell(row=row, column=4, value=rule["threshold"])
         rule_rows[str(rule["name"])] = row
@@ -503,12 +506,25 @@ def write_workbook(path: Path, config: dict[str, Any], payload: dict[str, Any]) 
         ws_summary.cell(row=s_row, column=4, value=f"=inputs!D{r_idx}")
         ws_summary.cell(row=s_row, column=5, value=f"=inputs!B{sc_idx}/12")
         ws_summary.cell(row=s_row, column=6, value="=inputs!$B$3/SQRT(12)")
-        # Use the live window to select 1 + rho for two months and avoid cancellation.
-        vf_formula = (
-            f"=IF(inputs!$B$4=0,1,IF(C{s_row}=2,1+inputs!$B$4,1+2*inputs!$B$4*"
-            f"(C{s_row}*(1-inputs!$B$4)-(1-inputs!$B$4^C{s_row}))/"
-            f"(C{s_row}*(1-inputs!$B$4)^2)))"
+        # Mirror variance_factor: closed form for negative rho, direct sum otherwise.
+        # The direct sum is expanded for this row's window and used only while the
+        # live window still equals it; an edited window falls back to the closed form.
+        rho_ref = "inputs!$B$4"
+        closed_form = (
+            f"1+2*{rho_ref}*(C{s_row}*(1-{rho_ref})-(1-{rho_ref}^C{s_row}))/"
+            f"(C{s_row}*(1-{rho_ref})^2)"
         )
+        window = rule_windows[record["rule"]]
+        terms = "+".join(f"{window - k}*{rho_ref}^{k}" for k in range(1, window))
+        direct_sum = f"1+2/{window}*({terms})"
+        vf_formula = (
+            f"=IF({rho_ref}=0,1,IF(C{s_row}=1,1,IF(C{s_row}=2,1+{rho_ref},"
+            f"IF(OR({rho_ref}<0,C{s_row}<>{window}),{closed_form},{direct_sum}))))"
+        )
+        if window <= 2 or len(vf_formula) > _MAX_EXCEL_FORMULA_CHARS:
+            vf_formula = (
+                f"=IF({rho_ref}=0,1,IF(C{s_row}=1,1,IF(C{s_row}=2,1+{rho_ref},{closed_form})))"
+            )
         ws_summary.cell(row=s_row, column=7, value=vf_formula)
         ws_summary.cell(
             row=s_row,
