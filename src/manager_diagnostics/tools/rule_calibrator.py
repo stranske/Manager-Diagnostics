@@ -71,16 +71,20 @@ def variance_factor(window: int, rho: float) -> float:
         rho_power_window = rho**window
         one_minus_rho_power_window = 1.0 - rho_power_window
         numerator = window * one_minus_rho - one_minus_rho_power_window
-        return 1.0 + 2.0 * rho * numerator / (window * one_minus_rho_sq)
-    # For rho >= 0, use direct sum to avoid catastrophic cancellation when rho is close to 1.
-    # variance_factor = 1 + 2 * sum_{k=1}^{window-1} (window - k) * rho^k / window
-    # This is numerically stable because we're adding positive terms.
-    total = 0.0
-    rho_power = rho
-    for k in range(1, window):
-        total += float(window - k) * rho_power
-        rho_power *= rho
-    return 1.0 + 2.0 * total / float(window)
+        result = 1.0 + 2.0 * rho * numerator / (window * one_minus_rho_sq)
+    else:
+        # For rho >= 0, use direct sum to avoid catastrophic cancellation when rho is close to 1.
+        # variance_factor = 1 + 2 * sum_{k=1}^{window-1} (window - k) * rho^k / window
+        # This is numerically stable because we're adding positive terms.
+        total = 0.0
+        rho_power = rho
+        for k in range(1, window):
+            total += float(window - k) * rho_power
+            rho_power *= rho
+        result = 1.0 + 2.0 * total / float(window)
+    if result <= 0.0:
+        raise ValueError(f"variance_factor nonpositive for window={window}, rho={rho}")
+    return result
 
 
 def check_probability(
