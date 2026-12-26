@@ -6,6 +6,7 @@ import json
 import math
 import re
 from argparse import ArgumentParser, Namespace
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
 
@@ -185,8 +186,14 @@ def annualized_return(returns: list[float]) -> float:
     return float(product ** (12.0 / len(returns)) - 1.0)
 
 
+def _round_half_up(value: float, places: int) -> float:
+    """Round like Excel's ROUND (ties away from zero), not Python's ties-to-even."""
+    quantum = Decimal(1).scaleb(-places)
+    return float(Decimal(repr(value)).quantize(quantum, rounding=ROUND_HALF_UP))
+
+
 def summarize_class(gross: list[float], rows: list[dict[str, float]]) -> dict[str, float]:
-    total_management = sum(round(row["management_fee"], 6) for row in rows)
+    total_management = sum(_round_half_up(row["management_fee"], 6) for row in rows)
     total_incentive = sum(row["paid"] for row in rows)
     ending_net = rows[-1]["net_nav"]
     ending_hwm = rows[-1]["high_water_mark"]

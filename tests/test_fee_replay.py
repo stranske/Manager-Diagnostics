@@ -230,6 +230,36 @@ def test_fee_replay_workbook_agrees_with_python(tmp_path: Path) -> None:
             _assert_close(_scalar(solution[key]), section_payload[label])
 
 
+def test_fee_replay_workbook_rounds_fee_ties_like_python(tmp_path: Path) -> None:
+    fund = tmp_path / "fund"
+    fund.mkdir()
+    (fund / "returns.csv").write_text(
+        "month,gross_return\n"
+        + "".join(f"2024-{month:02d},0.001953125\n" for month in range(1, 13)),
+        encoding="utf-8",
+    )
+    terms = {
+        "name": "A",
+        "management_fee_rate": 0.0234375,
+        "performance_fee_rate": 0,
+        "hurdle_rate": 0,
+        "high_water_mark": True,
+        "crystallisation_months": 12,
+    }
+    (fund / "terms.json").write_text(json.dumps({"classes": [terms]}), encoding="utf-8")
+    out = tmp_path / "out"
+    assert fee_replay.run(Namespace(fund_dir=fund, out=out)) == 0
+    payload = json.loads((out / "fee-replay.json").read_text(encoding="utf-8"))
+    # Each monthly fee is exactly 0.1953125; Excel ROUND gives 0.195313 (not 0.195312).
+    _assert_close(payload["classes"][0]["summary"]["total_management_fee"], 2.343756)
+    model = formulas.ExcelModel().loads(str(out / "fee-replay.xlsx")).finish()
+    solution = model.calculate()
+    _assert_close(
+        _scalar(solution["'[fee-replay.xlsx]SUMMARY'!B2"]),
+        payload["classes"][0]["summary"]["total_management_fee"],
+    )
+
+
 def test_fee_replay_workbook_needs_no_array_formulas(tmp_path: Path) -> None:
     out = tmp_path / "out"
     assert fee_replay.run(Namespace(fund_dir=DATA, out=out)) == 0
@@ -398,8 +428,9 @@ def test_fee_replay_rejects_non_finite_terms(tmp_path: Path) -> None:
         fee_replay.load_terms(path)
 
 
+@pytest.mark.parametrize("management_fee_rate", [0.01, 0.0])
 def test_fee_replay_not_computed_division_guard(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], management_fee_rate: float
 ) -> None:
     fund = tmp_path / "fund"
     fund.mkdir()
@@ -413,7 +444,7 @@ def test_fee_replay_not_computed_division_guard(
                 "classes": [
                     {
                         "name": "A",
-                        "management_fee_rate": 0.01,
+                        "management_fee_rate": management_fee_rate,
                         "performance_fee_rate": 0.1,
                         "hurdle_rate": 0,
                         "high_water_mark": True,
@@ -429,6 +460,8 @@ def test_fee_replay_not_computed_division_guard(
     assert code == 2
     captured = capsys.readouterr().out
     assert "not computed:" in captured
+    assert "'2024-01'" in captured
+    assert "'A'" in captured
     assert not (out / "fee-replay.json").exists()
     assert not (out / "fee-replay.xlsx").exists()
 
