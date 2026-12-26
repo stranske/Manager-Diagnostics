@@ -21,10 +21,12 @@ SUMMARY = (
 
 _NAME_PATTERN = re.compile(r"^[A-Za-z0-9 _-]+$")
 # The statistic is written to the workbook as a label, so it is validated like a name.
-_STATISTIC_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+# Allow spaces, letters, digits, hyphens, and underscores, up to 40 characters.
+_STATISTIC_PATTERN = re.compile(r"^[A-Za-z0-9 _-]{1,40}$")
 _MAX_RULES = 20
 _MAX_CHANGED = 5
 _MIN_WINDOW = 2
+_MAX_EXCEL_FORMULA_CHARS = 8192
 _MIN_HORIZON = 12
 _MIN_PATHS = 1000
 
@@ -61,9 +63,30 @@ def variance_factor(window: int, rho: float) -> float:
         raise ValueError(f"rho must be strictly between -1 and 1 (got {rho})")
     if rho == 0.0:
         return 1.0
-    numerator = 2.0 * rho * (window * (1.0 - rho) - (1.0 - rho**window))
-    denominator = window * (1.0 - rho) ** 2
-    return 1.0 + numerator / denominator
+    if window == 1:
+        return 1.0
+    # For rho < 0, use the closed form to avoid catastrophic cancellation in the
+    # alternating sum. For rho >= 0, use the direct sum (numerically stable).
+    if rho < 0.0:
+        one_minus_rho = 1.0 - rho
+        one_minus_rho_sq = one_minus_rho * one_minus_rho
+        rho_power_window = rho**window
+        one_minus_rho_power_window = 1.0 - rho_power_window
+        numerator = window * one_minus_rho - one_minus_rho_power_window
+        result = 1.0 + 2.0 * rho * numerator / (window * one_minus_rho_sq)
+    else:
+        # For rho >= 0, use direct sum to avoid catastrophic cancellation when rho is close to 1.
+        # variance_factor = 1 + 2 * sum_{k=1}^{window-1} (window - k) * rho^k / window
+        # This is numerically stable because we're adding positive terms.
+        total = 0.0
+        rho_power = rho
+        for k in range(1, window):
+            total += float(window - k) * rho_power
+            rho_power *= rho
+        result = 1.0 + 2.0 * total / float(window)
+    if result <= 0.0:
+        raise ValueError(f"variance_factor nonpositive for window={window}, rho={rho}")
+    return result
 
 
 def check_probability(
@@ -217,7 +240,7 @@ def validate_config(raw: Any) -> dict[str, Any]:
         statistic = item.get("statistic")
         if not isinstance(statistic, str) or not _STATISTIC_PATTERN.fullmatch(statistic):
             raise ConfigError(
-                f"rules[{idx}].statistic must be 1 to 40 letters, digits, hyphens or underscores"
+                f"rules[{idx}].statistic must be 1 to 40 letters, digits, spaces, hyphens or underscores"
             )
         entry: dict[str, Any] = {"name": name, "statistic": statistic}
         if statistic == "mean" or "window_months" in item:
@@ -319,6 +342,7 @@ def simulate(config: dict[str, Any]) -> dict[str, Any]:
                 }
             )
 
+    # If there are no evaluated rules, raise NotComputedError
     if not evaluated_rules:
         reasons = "; ".join(f"{item['rule']} ({item['reason']})" for item in not_evaluated)
         raise NotComputedError(f"no rule can be evaluated: {reasons}")
@@ -450,11 +474,13 @@ def write_workbook(path: Path, config: dict[str, Any], payload: dict[str, Any]) 
     ws_in.cell(row=row, column=4, value="threshold")
     row += 1
     rule_rows: dict[str, int] = {}
+    rule_windows: dict[str, int] = {}
     for rule in config["rules"]:
         ws_in.cell(row=row, column=1, value=rule["name"])
         ws_in.cell(row=row, column=2, value=rule["statistic"])
         if "window_months" in rule:
             ws_in.cell(row=row, column=3, value=rule["window_months"])
+            rule_windows[str(rule["name"])] = int(rule["window_months"])
         if "threshold" in rule:
             ws_in.cell(row=row, column=4, value=rule["threshold"])
         rule_rows[str(rule["name"])] = row
@@ -486,15 +512,26 @@ def write_workbook(path: Path, config: dict[str, Any], payload: dict[str, Any]) 
         ws_summary.cell(row=s_row, column=4, value=f"=inputs!D{r_idx}")
         ws_summary.cell(row=s_row, column=5, value=f"=inputs!B{sc_idx}/12")
         ws_summary.cell(row=s_row, column=6, value="=inputs!$B$3/SQRT(12)")
-        ws_summary.cell(
-            row=s_row,
-            column=7,
-            value=(
-                f"=IF(inputs!$B$4=0,1,1+2*inputs!$B$4*"
-                f"(C{s_row}*(1-inputs!$B$4)-(1-inputs!$B$4^C{s_row}))/"
-                f"(C{s_row}*(1-inputs!$B$4)^2))"
-            ),
+        # Mirror variance_factor: closed form for negative rho, direct sum otherwise.
+        # The direct sum is expanded for this row's window and used only while the
+        # live window still equals it; an edited window falls back to the closed form.
+        rho_ref = "inputs!$B$4"
+        closed_form = (
+            f"1+2*{rho_ref}*(C{s_row}*(1-{rho_ref})-(1-{rho_ref}^C{s_row}))/"
+            f"(C{s_row}*(1-{rho_ref})^2)"
         )
+        window = rule_windows[record["rule"]]
+        terms = "+".join(f"{window - k}*{rho_ref}^{k}" for k in range(1, window))
+        direct_sum = f"1+2/{window}*({terms})"
+        vf_formula = (
+            f"=IF({rho_ref}=0,1,IF(C{s_row}=1,1,IF(C{s_row}=2,1+{rho_ref},"
+            f"IF(OR({rho_ref}<0,C{s_row}<>{window}),{closed_form},{direct_sum}))))"
+        )
+        if window <= 2 or len(vf_formula) > _MAX_EXCEL_FORMULA_CHARS:
+            vf_formula = (
+                f"=IF({rho_ref}=0,1,IF(C{s_row}=1,1,IF(C{s_row}=2,1+{rho_ref},{closed_form})))"
+            )
+        ws_summary.cell(row=s_row, column=7, value=vf_formula)
         ws_summary.cell(
             row=s_row,
             column=8,
@@ -514,7 +551,9 @@ def write_workbook(path: Path, config: dict[str, Any], payload: dict[str, Any]) 
     censored_label = f"more than {horizon} months"
     ws_sim["A1"] = "Python calculation: not a formula"
     ws_sim["A2"] = "seed"
-    ws_sim["B2"] = payload["seed"]
+    # Write seed as a string to preserve exact integer value (Excel cannot represent
+    # large integers like 9007199254740993 exactly as floating-point)
+    ws_sim["B2"] = str(payload["seed"])
     ws_sim["A3"] = "paths"
     ws_sim["B3"] = payload["paths"]
     ws_sim["A4"] = "horizon_months"
