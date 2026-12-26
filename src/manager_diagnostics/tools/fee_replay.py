@@ -116,6 +116,8 @@ def load_terms(path: Path) -> list[dict[str, Any]]:
     seen: set[str] = set()
     for terms in parsed:
         key = terms["name"].casefold()
+        if key == "summary":
+            raise InputError(f"class {terms['name']!r} name is reserved for the summary sheet")
         if key in seen:
             raise InputError(f"class {terms['name']!r} name is duplicated")
         seen.add(key)
@@ -156,7 +158,7 @@ def replay_fees(gross: list[float], terms: dict[str, Any]) -> list[dict[str, flo
             paid = 0.0
 
         net_nav = nav - accrual
-        if previous_net <= 0 or nav <= 0:
+        if net_nav <= 0 or nav <= 0:
             raise FeeReplayNotComputedError(month_index)
         net_return = net_nav / previous_net - 1.0
         previous_net = net_nav
@@ -274,8 +276,16 @@ def _write_class_sheet(
         after_mgmt = f"({grossed}-D{row})"
         sheet.cell(row=row, column=12, value=f"=IF(MOD(ROW()-8,{refs['c']})=0,1,L{row - 1}+1)")
         sheet.cell(row=row, column=5, value=f"=I{row - 1}*(1+{refs['h']}*L{row}/12)")
-        sheet.cell(row=row, column=6, value=f"={refs['p']}*MAX({after_mgmt}-E{row},0)")
-        sheet.cell(row=row, column=7, value=f"=IF(MOD(ROW()-7,{refs['c']})=0,F{row},0)")
+        sheet.cell(
+            row=row,
+            column=6,
+            value=f"=IF(MOD(ROW()-7,{refs['c']})=0,0,{refs['p']}*MAX({after_mgmt}-E{row},0))",
+        )
+        sheet.cell(
+            row=row,
+            column=7,
+            value=f"=IF(MOD(ROW()-7,{refs['c']})=0,{refs['p']}*MAX({after_mgmt}-E{row},0),0)",
+        )
         sheet.cell(row=row, column=8, value=f"={after_mgmt}-G{row}")
         sheet.cell(
             row=row,
@@ -285,11 +295,7 @@ def _write_class_sheet(
                 f"IF({refs['hwm']}=1,MAX(I{row - 1},H{row}),H{row}),I{row - 1})"
             ),
         )
-        sheet.cell(
-            row=row,
-            column=10,
-            value=f"=H{row}-IF(MOD(ROW()-7,{refs['c']})=0,0,F{row})",
-        )
+        sheet.cell(row=row, column=10, value=f"=H{row}-F{row}")
         sheet.cell(row=row, column=11, value=f"=J{row}/J{row - 1}-1")
         sheet.cell(row=row, column=13, value=f"=1+B{row}")
         sheet.cell(row=row, column=14, value=f"=1+K{row}")

@@ -38,8 +38,22 @@ high-water mark on. Start NAV 100.
 **V1:** gross +10%, −10%, +10%; incentive 20%. Paid 2.00, 0, 0. Net NAV 108.00, 97.20,
 106.92.
 
+- Month 1: 100 × 1.10 = 110.00, above the mark 100, so pay 20% × (110 − 100) = 2.00 and
+  NAV is 108.00. The high-water mark becomes 108.00.
+- Month 2: 108.00 × 0.90 = 97.20, below the mark, so no fee.
+- Month 3: 97.20 × 1.10 = 106.92, still below the mark 108.00, so no payment.
+
 **V2:** V1 with `c` = 3. Paid 0, 0, 1.78. Net NAV 108.00, 99.00, 107.12. Net returns 0.08,
 −0.083333, 0.082020.
+
+- Month 1: NAV 110.00; accrual 20% × (110 − 100) = 2.00; net NAV 110.00 − 2.00 = 108.00.
+- Month 2: NAV 110.00 × 0.90 = 99.00, below the mark 100, so the accrual is 0 and net NAV
+  is 99.00.
+- Month 3: NAV 99.00 × 1.10 = 108.90; crystallise and pay 20% × (108.90 − 100) = 1.78;
+  net NAV 108.90 − 1.78 = 107.12.
+
+**V6:** the total management fee is the sum of the monthly management fees, each rounded to
+6 decimal places (the workbook uses `ROUND(…, 6)` the same way).
 
 ## Source
 

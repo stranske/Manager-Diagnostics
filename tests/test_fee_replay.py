@@ -18,6 +18,7 @@ from manager_diagnostics.inputs import InputError
 from manager_diagnostics.tools import fee_replay
 
 DATA = Path(__file__).parent / "data" / "fee_replay"
+DATA_VARIED = Path(__file__).parent / "data" / "fee_replay_varied"
 TOL = 1e-6
 
 
@@ -187,9 +188,9 @@ def _formula_cells(workbook_path: Path) -> dict[str, Cell]:
     return cells
 
 
-def test_fee_replay_workbook_agrees_with_python(tmp_path: Path) -> None:
+def _assert_workbook_agrees_with_python(fund_dir: Path, tmp_path: Path) -> None:
     out = tmp_path / "out"
-    assert fee_replay.run(Namespace(fund_dir=DATA, out=out)) == 0
+    assert fee_replay.run(Namespace(fund_dir=fund_dir, out=out)) == 0
     payload = json.loads((out / "fee-replay.json").read_text(encoding="utf-8"))
     workbook_path = out / "fee-replay.xlsx"
     formula_cells = _formula_cells(workbook_path)
@@ -205,6 +206,17 @@ def test_fee_replay_workbook_agrees_with_python(tmp_path: Path) -> None:
             assert key in solution
             assert f"{sheet_name}!J{row}" in formula_cells
             _assert_close(_scalar(solution[key]), month_row["net_nav"])
+            accrual_key = f"'[fee-replay.xlsx]{sheet_name}'!F{row}"
+            paid_key = f"'[fee-replay.xlsx]{sheet_name}'!G{row}"
+            assert f"{sheet_name}!F{row}" in formula_cells
+            assert f"{sheet_name}!G{row}" in formula_cells
+            _assert_close(_scalar(solution[accrual_key]), month_row["accrual"])
+            _assert_close(_scalar(solution[paid_key]), month_row["paid"])
+        crystallisation = class_payload["terms"]["crystallisation_months"]
+        crystallised_row = 7 + crystallisation
+        crystallised = class_payload["monthly"][crystallisation - 1]
+        assert crystallised["accrual"] == 0.0
+        assert _scalar(solution[f"'[fee-replay.xlsx]{sheet_name}'!F{crystallised_row}"]) == 0.0
 
     summary_labels = (
         "total_management_fee",
@@ -228,6 +240,16 @@ def test_fee_replay_workbook_agrees_with_python(tmp_path: Path) -> None:
             assert cell_key in formula_cells
             assert str(formula_cells[cell_key].value).startswith("=")
             _assert_close(_scalar(solution[key]), section_payload[label])
+
+
+def test_fee_replay_workbook_agrees_with_python(tmp_path: Path) -> None:
+    # V6 inputs: A 1.2%/20%/12 months, B 1.8%/15%/12 months.
+    _assert_workbook_agrees_with_python(DATA, tmp_path)
+
+
+def test_fee_replay_workbook_agrees_with_python_varied_terms(tmp_path: Path) -> None:
+    # Class B: hurdle 6%, no high-water mark, crystallisation every 3 months.
+    _assert_workbook_agrees_with_python(DATA_VARIED, tmp_path)
 
 
 def test_fee_replay_workbook_rounds_fee_ties_like_python(tmp_path: Path) -> None:
@@ -538,3 +560,59 @@ def test_fee_replay_not_computed_missing_inputs(
     assert code == 2
     assert "not computed:" in capsys.readouterr().out
     assert not (out_b / "fee-replay.xlsx").exists()
+
+
+def _write_single_class_fund(fund: Path, returns: str, **overrides: object) -> None:
+    fund.mkdir()
+    (fund / "returns.csv").write_text(returns, encoding="utf-8")
+    terms = {
+        "name": "A",
+        "management_fee_rate": 0.0,
+        "performance_fee_rate": 0.2,
+        "hurdle_rate": 0,
+        "high_water_mark": True,
+        "crystallisation_months": 12,
+    }
+    terms.update(overrides)
+    (fund / "terms.json").write_text(json.dumps({"classes": [terms]}), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("returns", "overrides", "month"),
+    [
+        ("month,gross_return\n2024-01,-1.0\n2024-02,0.01\n", {}, "2024-01"),
+        ("month,gross_return\n2024-01,0.01\n2024-02,-1.5\n", {}, "2024-02"),
+        (
+            "month,gross_return\n2024-01,1.0\n2024-02,0.0\n",
+            {"management_fee_rate": 18.0},
+            "2024-02",
+        ),
+    ],
+)
+def test_fee_replay_not_computed_non_positive_month(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    returns: str,
+    overrides: dict[str, object],
+    month: str,
+) -> None:
+    fund = tmp_path / "fund"
+    _write_single_class_fund(fund, returns, **overrides)
+    out = tmp_path / "out"
+    assert fee_replay.run(Namespace(fund_dir=fund, out=out)) == 2
+    captured = capsys.readouterr().out
+    assert captured.startswith("not computed:")
+    assert f"'{month}'" in captured
+    assert "'A'" in captured
+    assert not out.exists() or not any(out.iterdir())
+
+
+@pytest.mark.parametrize("name", ["summary", "Summary", "SUMMARY"])
+def test_fee_replay_rejects_summary_class_name(tmp_path: Path, name: str) -> None:
+    path = tmp_path / "terms.json"
+    path.write_text(
+        json.dumps({"classes": [_default_terms(name=name, crystallisation_months=12)]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(InputError, match="reserved for the summary sheet"):
+        fee_replay.load_terms(path)
