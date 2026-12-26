@@ -6,7 +6,6 @@ Implements the seven-step calculation documented in ``docs/methods/peer-rank.md`
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import sys
 from dataclasses import dataclass
@@ -18,6 +17,7 @@ import openpyxl
 from openpyxl.utils import get_column_letter
 
 from manager_diagnostics.inputs import InputError, MonthlyTable, month_index, read_monthly_csv
+from manager_diagnostics.outputs import publish_pair
 
 SUMMARY = (
     "Rank a fund's compounded return among peers, with resampling range and incomplete-peer bounds."
@@ -524,11 +524,15 @@ def run(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    write_workbook(out_dir / "peer-rank.xlsx", result, resampling)
     payload = build_json_payload(result, resampling)
-    (out_dir / "peer-rank.json").write_text(
-        json.dumps(payload, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    try:
+        publish_pair(
+            out_dir,
+            "peer-rank",
+            lambda path: write_workbook(path, result, resampling),
+            payload,
+        )
+    except OSError as error:
+        print(f"not computed: cannot write the output files: {error}")
+        return 2
     return 0

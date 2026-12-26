@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import csv
-import json
 import math
 import re
 from argparse import ArgumentParser, Namespace
@@ -18,6 +17,7 @@ from openpyxl.utils import get_column_letter
 from scipy.stats import chi2
 
 from manager_diagnostics.inputs import InputError, MonthlyTable, read_monthly_csv
+from manager_diagnostics.outputs import publish_pair
 
 SUMMARY = (
     "Tests reported monthly returns for serial correlation and compares the result with peers."
@@ -511,11 +511,11 @@ def run(args: Namespace) -> int:
 
     payload = build_json_payload(result)
     try:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        write_workbook(out_dir / "marking-checks.xlsx", result)
-        (out_dir / "marking-checks.json").write_text(
-            json.dumps(payload, indent=2) + "\n",
-            encoding="utf-8",
+        publish_pair(
+            out_dir,
+            "marking-checks",
+            lambda path: write_workbook(path, result),
+            payload,
         )
     except OSError as error:
         print(f"not computed: cannot write the output files: {error}")
