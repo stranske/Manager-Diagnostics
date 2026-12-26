@@ -181,6 +181,51 @@ def test_publish_pair_keeps_backup_when_restoring_the_workbook_fails(tmp_path: P
     assert not (out_dir / ".pair.json.staging").exists()
 
 
+def test_retry_after_failed_restore_refuses_to_clobber_recovery_backup(
+    tmp_path: Path,
+) -> None:
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    def write_first(path: Path) -> None:
+        path.write_bytes(b"first-workbook")
+
+    publish_pair(out_dir, "pair", write_first, {"v": 1})
+
+    def write_second(path: Path) -> None:
+        path.write_bytes(b"second-workbook")
+
+    original_replace = Path.replace
+    move_count = 0
+
+    def failing_replace(self: Path, target: Path) -> Path:
+        nonlocal move_count
+        move_count += 1
+        if move_count == 2 and self.name.endswith(".staging"):
+            raise OSError("simulated second move failure")
+        if self.name.endswith(".backup"):
+            raise OSError("simulated restore failure")
+        return original_replace(self, target)
+
+    with (
+        patch.object(Path, "replace", failing_replace),
+        pytest.raises(OSError, match="simulated restore failure"),
+    ):
+        publish_pair(out_dir, "pair", write_second, {"v": 2})
+
+    backup = out_dir / ".pair.xlsx.backup"
+    backup_bytes = backup.read_bytes()
+    assert backup_bytes == b"first-workbook"
+
+    def write_third(path: Path) -> None:
+        path.write_bytes(b"third-workbook")
+
+    with pytest.raises(OSError, match="recovery backup from a failed publish"):
+        publish_pair(out_dir, "pair", write_third, {"v": 3})
+
+    assert backup.read_bytes() == backup_bytes
+
+
 def _fail_partial_workbook(path: Path) -> None:
     path.write_bytes(b"partial")
     raise OSError("simulated workbook write failure")

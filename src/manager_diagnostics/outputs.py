@@ -27,6 +27,11 @@ def publish_pair(
     backup = xlsx_final.with_name(f".{xlsx_final.name}.backup")
     has_backup = False
     if xlsx_final.is_file():
+        if backup.is_file():
+            raise OSError(
+                f"{backup} is a recovery backup from a failed publish; "
+                "remove or recover it before retrying"
+            )
         try:
             shutil.copy2(xlsx_final, backup)
         except OSError:
