@@ -99,8 +99,6 @@ six==1.17.0
 tqdm==4.70.2
     # via formulas
 typing-extensions==4.15.0
-    # via
-    #   mypy
-    #   referencing
+    # via mypy
 tzdata==2026.6
     # via python-dateutil

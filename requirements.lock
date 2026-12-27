@@ -43,9 +43,7 @@ numpy==2.5.5
     #   formulas
     #   numpy-financial
     #   scipy
-numpy-financial==1.0.0 ; python_full_version < '3.13'
-    # via formulas
-numpy-financial==1.1.0 ; python_full_version >= '3.13'
+numpy-financial==1.1.0
     # via formulas
 openpyxl==3.1.5
     # via manager-diagnostics (pyproject.toml)
@@ -105,8 +103,6 @@ six==1.17.0
 tqdm==4.70.2
     # via formulas
 typing-extensions==4.16.0
-    # via
-    #   mypy
-    #   referencing
+    # via mypy
 tzdata==2026.6
     # via python-dateutil
