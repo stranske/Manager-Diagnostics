@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 from argparse import Namespace
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -706,13 +707,16 @@ def test_alpha_check_refuses_unsafe_factor_names(
             assert named in output
 
 
-def _write_orthogonal_lag_inputs(fund_dir: Path) -> Path:
+_ORTHOGONAL_LAG_SHIFTS = tuple(Decimal(step) / Decimal(100) for step in range(25))
+
+
+def _write_orthogonal_lag_inputs(fund_dir: Path, *, shift: Decimal = Decimal("0.0000")) -> Path:
     """Write 4-decimal CSV inputs where lagged terms add zero exact explanatory power.
 
     In exact arithmetic the plain residuals are orthogonal to the constant, same-month Equity,
-    and both lagged Equity columns, so plain.ssr == lagged.ssr. In IEEE-754 floating point,
-    independent OLS fits make plain.ssr - lagged.ssr slightly negative in both Python and
-    workbook calculations.
+    and both lagged Equity columns, so plain.ssr == lagged.ssr for any constant return shift.
+    Because the sign of the tiny IEEE-754 rounding difference depends on BLAS/LAPACK reduction
+    order, tests scan ``_ORTHOGONAL_LAG_SHIFTS`` until rounding makes ``plain.ssr < lagged.ssr``.
     """
     equity = (
         "-0.0950",
@@ -754,43 +758,46 @@ def _write_orthogonal_lag_inputs(fund_dir: Path) -> Path:
         "0.0860",
         "0.0890",
     )
-    net_returns = (
-        "-0.0809",
-        "-0.0744",
-        "-0.0703",
-        "-0.0665",
-        "-0.0611",
-        "-0.0550",
-        "-0.0501",
-        "-0.0439",
-        "-0.0399",
-        "-0.0341",
-        "-0.0300",
-        "-0.0259",
-        "-0.0211",
-        "-0.0141",
-        "-0.0109",
-        "-0.0040",
-        "0.0000",
-        "0.0050",
-        "0.0091",
-        "0.0150",
-        "0.0201",
-        "0.0241",
-        "0.0300",
-        "0.0361",
-        "0.0399",
-        "0.0450",
-        "0.0491",
-        "0.0549",
-        "0.0601",
-        "0.0641",
-        "0.0699",
-        "0.0759",
-        "0.0800",
-        "0.0859",
-        "0.0911",
-        "0.0939",
+    net_returns = tuple(
+        f"{Decimal(value) + shift:.4f}"
+        for value in (
+            "-0.0809",
+            "-0.0744",
+            "-0.0703",
+            "-0.0665",
+            "-0.0611",
+            "-0.0550",
+            "-0.0501",
+            "-0.0439",
+            "-0.0399",
+            "-0.0341",
+            "-0.0300",
+            "-0.0259",
+            "-0.0211",
+            "-0.0141",
+            "-0.0109",
+            "-0.0040",
+            "0.0000",
+            "0.0050",
+            "0.0091",
+            "0.0150",
+            "0.0201",
+            "0.0241",
+            "0.0300",
+            "0.0361",
+            "0.0399",
+            "0.0450",
+            "0.0491",
+            "0.0549",
+            "0.0601",
+            "0.0641",
+            "0.0699",
+            "0.0759",
+            "0.0800",
+            "0.0859",
+            "0.0911",
+            "0.0939",
+        )
     )
     months_all = [
         f"{2021 + (10 + i) // 12:04d}-{(10 + i) % 12 + 1:02d}" for i in range(len(equity))
@@ -809,56 +816,68 @@ def _write_orthogonal_lag_inputs(fund_dir: Path) -> Path:
 
 def test_alpha_check_lag_test_clamps_negative_ssr_diff_in_python(tmp_path: Path) -> None:
     """When rounding makes plain.ssr < lagged.ssr, Python clamps the lag F-statistic at 0."""
-    fund_dir = _write_orthogonal_lag_inputs(tmp_path / "fund")
-    returns = read_monthly_csv(fund_dir / "returns.csv")
-    factors = read_monthly_csv(fund_dir / "factors.csv")
-    data = _prepare_inputs(
-        returns,
-        factors,
-        window=36,
-        lags=2,
-        hac_lags_raw=None,
-        market_raw=None,
-        significance=0.05,
-    )
-    plain_fit = regress(data.y, _plain_columns(data), data.hac_lags)
-    lagged_fit = regress(data.y, _lagged_columns(data), data.hac_lags)
-    assert plain_fit.ssr - lagged_fit.ssr < 0.0
+    for idx, shift in enumerate(_ORTHOGONAL_LAG_SHIFTS):
+        fund_dir = _write_orthogonal_lag_inputs(tmp_path / f"fund_{idx}", shift=shift)
+        returns = read_monthly_csv(fund_dir / "returns.csv")
+        factors = read_monthly_csv(fund_dir / "factors.csv")
+        data = _prepare_inputs(
+            returns,
+            factors,
+            window=36,
+            lags=2,
+            hac_lags_raw=None,
+            market_raw=None,
+            significance=0.05,
+        )
+        plain_fit = regress(data.y, _plain_columns(data), data.hac_lags)
+        lagged_fit = regress(data.y, _lagged_columns(data), data.hac_lags)
+        if plain_fit.ssr - lagged_fit.ssr >= 0.0:
+            continue
 
-    out_dir = tmp_path / "out"
-    assert _run(fund_dir, out_dir, "--window", "36") == 0
-    lag_test = _payload(out_dir)["lag_test"]
-    assert lag_test["f"] == 0.0
-    assert lag_test["p_value"] == 1.0
-    assert lag_test["flag"] is False
+        out_dir = tmp_path / f"out_{idx}"
+        assert _run(fund_dir, out_dir, "--window", "36") == 0
+        lag_test = _payload(out_dir)["lag_test"]
+        assert lag_test["f"] == 0.0
+        assert lag_test["p_value"] == 1.0
+        assert lag_test["flag"] is False
+        return
+
+    pytest.fail("no 4-decimal orthogonal-lag shift produced plain.ssr < lagged.ssr in Python")
 
 
 def test_alpha_check_lag_test_clamps_negative_ssr_diff_in_workbook(tmp_path: Path) -> None:
     """When rounding makes plain!SSR < lagged!SSR, workbook lag_test returns f=0, p=1, flag=0."""
-    fund_dir = _write_orthogonal_lag_inputs(tmp_path / "fund")
-    out_dir = tmp_path / "out"
-    assert _run(fund_dir, out_dir, "--window", "36") == 0
+    for idx, shift in enumerate(_ORTHOGONAL_LAG_SHIFTS):
+        fund_dir = _write_orthogonal_lag_inputs(tmp_path / f"fund_{idx}", shift=shift)
+        out_dir = tmp_path / f"out_{idx}"
+        assert _run(fund_dir, out_dir, "--window", "36") == 0
 
-    xlsx_path = out_dir / "alpha-check.xlsx"
-    assert array_formulas(xlsx_path) == []
-    book = openpyxl.load_workbook(xlsx_path)
-    solution = _recalculate(xlsx_path)
+        xlsx_path = out_dir / "alpha-check.xlsx"
+        book = openpyxl.load_workbook(xlsx_path)
+        solution = _recalculate(xlsx_path)
 
-    ssr_cells: dict[str, float] = {}
-    for sheet in ("plain", "lagged"):
-        ws = book[sheet]
-        ssr_row = next(row for row in range(1, ws.max_row + 1) if ws.cell(row, 1).value == "SSR")
-        ssr_cells[sheet] = _scalar(solution[f"'[{xlsx_path.name}]{sheet.upper()}'!C{ssr_row}"])
-    assert ssr_cells["plain"] - ssr_cells["lagged"] < 0.0
+        ssr_cells: dict[str, float] = {}
+        for sheet in ("plain", "lagged"):
+            ws = book[sheet]
+            ssr_row = next(
+                row for row in range(1, ws.max_row + 1) if ws.cell(row, 1).value == "SSR"
+            )
+            ssr_cells[sheet] = _scalar(solution[f"'[{xlsx_path.name}]{sheet.upper()}'!C{ssr_row}"])
+        if ssr_cells["plain"] - ssr_cells["lagged"] >= 0.0:
+            continue
 
-    ws_summary = book["summary"]
-    rows = _summary_rows(ws_summary)
-    prefix = f"'[{xlsx_path.name}]SUMMARY'!"
-    for label in ("lag_test f", "lag_test p_value", "lag_test flag"):
-        assert str(ws_summary[f"B{rows[label]}"].value).startswith("="), label
-    assert _scalar(solution[f"{prefix}B{rows['lag_test f']}"]) == 0.0
-    assert _scalar(solution[f"{prefix}B{rows['lag_test p_value']}"]) == 1.0
-    assert _scalar(solution[f"{prefix}B{rows['lag_test flag']}"]) == 0.0
+        assert array_formulas(xlsx_path) == []
+        ws_summary = book["summary"]
+        rows = _summary_rows(ws_summary)
+        prefix = f"'[{xlsx_path.name}]SUMMARY'!"
+        for label in ("lag_test f", "lag_test p_value", "lag_test flag"):
+            assert str(ws_summary[f"B{rows[label]}"].value).startswith("="), label
+        assert _scalar(solution[f"{prefix}B{rows['lag_test f']}"]) == 0.0
+        assert _scalar(solution[f"{prefix}B{rows['lag_test p_value']}"]) == 1.0
+        assert _scalar(solution[f"{prefix}B{rows['lag_test flag']}"]) == 0.0
+        return
+
+    pytest.fail("no 4-decimal orthogonal-lag shift produced plain!SSR < lagged!SSR in workbook")
 
 
 def test_cli_list_includes_alpha_check(capsys: pytest.CaptureFixture[str]) -> None:
