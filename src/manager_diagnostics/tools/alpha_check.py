@@ -420,7 +420,7 @@ def compute_payload(data: AlphaCheckInputs) -> dict[str, Any]:
             lag_betas.append(_entry(lagged, base + lag, df_lagged, name=name, lag=lag))
 
     q = n_factors * data.lags
-    f_value = ((plain.ssr - lagged.ssr) / q) / (lagged.ssr / df_lagged)
+    f_value = (max(0.0, plain.ssr - lagged.ssr) / q) / (lagged.ssr / df_lagged)
     f_p = float(f_dist.sf(f_value, q, df_lagged))
 
     plain_alpha = _alpha_entry(plain, df_plain)
@@ -758,7 +758,8 @@ def _write_summary_sheet(
     df1_row = summary.add("lag_test df1", f"={lagged.stat_cells['k']}-{plain.stat_cells['k']}")
     df2_row = summary.add("lag_test df2", f"={lagged.stat_cells['df']}")
     f_row = summary.add(
-        "lag_test f", f"=(({ssr_plain}-{ssr_lagged})/B{df1_row})/({ssr_lagged}/B{df2_row})"
+        "lag_test f",
+        f"=(MAX(0,{ssr_plain}-{ssr_lagged})/B{df1_row})/({ssr_lagged}/B{df2_row})",
     )
     p_row = summary.add("lag_test p_value", f"=FDIST(B{f_row},B{df1_row},B{df2_row})")
     summary.add("lag_test flag", f"=IF(B{p_row}<{sig},1,0)")
