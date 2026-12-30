@@ -75,6 +75,13 @@ def test_reads_literal_and_escaped_quotes_in_column_names(tmp_path: Path) -> Non
     assert table.columns == {'net"return': (0.01,), 'gross"return': (0.02,)}
 
 
+def test_preserves_crlf_inside_quoted_column_name(tmp_path: Path) -> None:
+    path = tmp_path / "returns.csv"
+    path.write_bytes(b'month,"net\r\nreturn"\r\n2026-01,0.01\r\n')
+
+    assert read_monthly_csv(path).column("net\r\nreturn") == (0.01,)
+
+
 def test_reports_csv_syntax_errors_with_file_and_row(tmp_path: Path) -> None:
     with pytest.raises(InputError, match=r"returns\.csv row 2:"):
         read_monthly_csv(_write(tmp_path, 'month,r\n2026-01,"0.0"x\n'))

@@ -11,7 +11,6 @@ import csv
 import math
 import re
 from dataclasses import dataclass
-from io import StringIO
 from pathlib import Path
 
 MONTH = re.compile(r"(\d{4})-(0[1-9]|1[0-2])")
@@ -59,15 +58,15 @@ def read_monthly_csv(path: Path, *, returns: bool = True) -> MonthlyTable:
     value larger than ``MAX_ABS_MONTHLY_RETURN`` in size is refused as a percentage typed
     where a decimal belongs. Pass ``returns=False`` for files that hold levels, not returns.
     """
-    text = path.read_text(encoding="utf-8-sig")
-    reader = csv.reader(StringIO(text), strict=True)
-    try:
-        rows = list(reader)
-    except csv.Error as error:
-        message = str(error)
-        if message == "unexpected end of data":
-            message = "quoted field is not closed"
-        raise InputError(f"{path.name} row {reader.line_num}: {message}") from error
+    with path.open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.reader(handle, strict=True)
+        try:
+            rows = list(reader)
+        except csv.Error as error:
+            message = str(error)
+            if message == "unexpected end of data":
+                message = "quoted field is not closed"
+            raise InputError(f"{path.name} row {reader.line_num}: {message}") from error
     if not rows:
         raise InputError(f"{path.name}: the file is empty")
     header = [cell.strip() for cell in rows[0]]
