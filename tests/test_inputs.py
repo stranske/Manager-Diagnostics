@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+from io import StringIO
 from pathlib import Path
 
 import pytest
@@ -31,11 +33,19 @@ def test_year_end_is_consecutive(tmp_path: Path) -> None:
     assert month_index("2025-01") - month_index("2024-12") == 1
 
 
+_TRUNCATED_RETURNS_CSV = 'month,net_return,gross_return\n2026-01,0.1,0.11\n2026-02,"0.2'
+
+
+def test_truncated_csv_stdlib_parser_yields_short_last_row() -> None:
+    """Document adversarial-panel scenario: csv.reader closes the quote at EOF."""
+    rows = list(csv.reader(StringIO(_TRUNCATED_RETURNS_CSV)))
+    assert rows[-1] == ["2026-02", "0.2"]
+
+
 def test_truncated_csv_inside_quoted_field_is_rejected(tmp_path: Path) -> None:
     """A partial export that ends mid-quoted-field must not parse as valid returns."""
-    text = 'month,net_return,gross_return\n2026-01,0.1,0.11\n2026-02,"0.2'
     with pytest.raises(InputError, match=r"row 3.*quoted field is not closed") as caught:
-        read_monthly_csv(_write(tmp_path, text))
+        read_monthly_csv(_write(tmp_path, _TRUNCATED_RETURNS_CSV))
     assert "returns.csv" in str(caught.value)
 
 
