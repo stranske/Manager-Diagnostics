@@ -15,9 +15,12 @@ from manager_diagnostics import cli
 from manager_diagnostics.inputs import MonthlyTable, read_monthly_csv
 from manager_diagnostics.tools.peer_rank import (
     NotComputedError,
+    RankResult,
+    ResamplingResult,
     compute_peer_rank,
     quartile_for_percentile,
     resample_peer_rank,
+    write_workbook,
 )
 from tests.workbook_rules import array_formulas
 
@@ -190,6 +193,78 @@ def test_peer_rank_is_reproducible() -> None:
     assert (first.percentile_p5 != other.percentile_p5) or (
         first.percentile_p95 != other.percentile_p95
     )
+
+
+def test_peer_rank_workbook_stores_formula_like_peer_names_as_text(tmp_path: Path) -> None:
+    formula_like = "=1+1"
+    months = ("2024-01", "2024-02", "2024-03")
+    series: tuple[float, ...] = (0.01, 0.01, 0.01)
+    complete: dict[str, tuple[float, ...]] = {f"peer_{idx}": series for idx in range(1, 8)}
+    complete[formula_like] = series
+    incomplete_name = "=incomplete"
+    result = RankResult(
+        months=months,
+        fund_returns=series,
+        complete_peer_returns=complete,
+        incomplete_peer_returns={incomplete_name: (0.01, None, None)},
+        ignored_peers=(),
+        stopped_or_late_peers=("=stopped",),
+        fund_growth=1.0,
+        fund_annual_return=0.0,
+        peer_growth={formula_like: 1.0},
+        peer_annual_return={formula_like: 0.0},
+        rank=5,
+        rank_of=5,
+        peers_higher=4,
+        peers_lower=4,
+        peers_equal=0,
+        peers_beaten=4.0,
+        percentile=50.0,
+        worst_percentile=40.0,
+        best_percentile=60.0,
+        worst_rank=6,
+        best_rank=4,
+    )
+    resampling = ResamplingResult(
+        window_months=3,
+        block_length=1,
+        resamples=10,
+        seed=0,
+        percentile_p5=10.0,
+        percentile_p95=90.0,
+        range_width=80.0,
+        quartile_shares={"top": 0.0, "second": 1.0, "third": 0.0, "bottom": 0.0},
+        quartile="second",
+        quartile_reason=None,
+    )
+    xlsx_path = tmp_path / "peer-rank.xlsx"
+    write_workbook(xlsx_path, result, resampling)
+
+    wb = openpyxl.load_workbook(xlsx_path, data_only=False)
+    ws_data = wb["data"]
+    ws_rank = wb["rank"]
+    ws_resamp = wb["resampling"]
+
+    data_col = next(
+        col
+        for col in range(2, ws_data.max_column + 1)
+        if ws_data.cell(1, col).value == formula_like
+    )
+    assert ws_data.cell(1, data_col).data_type == "s"
+
+    rank_row = next(
+        row for row in range(2, ws_rank.max_row + 1) if ws_rank.cell(row, 1).value == formula_like
+    )
+    assert ws_rank.cell(rank_row, 1).data_type == "s"
+
+    resamp_by_label = {
+        str(ws_resamp.cell(row, 1).value): ws_resamp.cell(row, 2)
+        for row in range(3, ws_resamp.max_row + 1)
+    }
+    assert resamp_by_label["incomplete_peers"].data_type == "s"
+    assert resamp_by_label["stopped_or_late_peers"].data_type == "s"
+    assert resamp_by_label["incomplete_peers"].value == incomplete_name
+    assert resamp_by_label["stopped_or_late_peers"].value == "=stopped"
 
 
 def test_peer_rank_workbook_agrees_with_python(tmp_path: Path) -> None:

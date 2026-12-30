@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 import openpyxl
+from openpyxl.cell.cell import Cell
 from openpyxl.utils import get_column_letter
 
 from manager_diagnostics.inputs import InputError, MonthlyTable, month_index, read_monthly_csv
@@ -357,6 +358,16 @@ def build_json_payload(result: RankResult, resampling: ResamplingResult) -> dict
     }
 
 
+_FORMULA_PREFIX_CHARS = "=+-@"
+
+
+def _write_user_text(cell: Cell, text: str) -> None:
+    """Store user-controlled text as a literal string, not an Excel formula."""
+    cell.value = text
+    if text[:1] in _FORMULA_PREFIX_CHARS:
+        cell.data_type = "s"
+
+
 def write_workbook(path: Path, result: RankResult, resampling: ResamplingResult) -> None:
     """Write ``peer-rank.xlsx`` with ``data``, live-formula ``rank``, and ``resampling`` sheets."""
     workbook = openpyxl.Workbook()
@@ -380,7 +391,7 @@ def write_workbook(path: Path, result: RankResult, resampling: ResamplingResult)
         ret_col = 2 + entity_idx
         fac_col = factor_offset + entity_idx
         ret_letter = get_column_letter(ret_col)
-        ws_data.cell(1, ret_col, name)
+        _write_user_text(ws_data.cell(1, ret_col), name)
         ws_data.cell(1, fac_col, f"1+{name}")
         for row_idx, value in enumerate(series, start=2):
             if value is not None:
@@ -411,7 +422,7 @@ def write_workbook(path: Path, result: RankResult, resampling: ResamplingResult)
         entity_idx = row_idx - 2
         ret_letter = get_column_letter(2 + entity_idx)
         fac_letter = get_column_letter(factor_offset + entity_idx)
-        ws_rank.cell(row_idx, 1, name)
+        _write_user_text(ws_rank.cell(row_idx, 1), name)
         ws_rank.cell(row_idx, 3, f"=COUNT(data!{ret_letter}2:{ret_letter}{last_data_row})")
         if row_idx == 2:
             ws_rank.cell(row_idx, 2, "fund")
@@ -485,7 +496,11 @@ def write_workbook(path: Path, result: RankResult, resampling: ResamplingResult)
     )
     for offset, (label, value) in enumerate(resampling_rows, start=3):
         ws_resamp.cell(offset, 1, label)
-        ws_resamp.cell(offset, 2, value)
+        value_cell = ws_resamp.cell(offset, 2)
+        if isinstance(value, str):
+            _write_user_text(value_cell, value)
+        else:
+            value_cell.value = value
 
     workbook.save(path)
 
