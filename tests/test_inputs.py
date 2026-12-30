@@ -1,7 +1,20 @@
-"""Tests for the shared monthly CSV reader."""
+"""Tests for the shared monthly CSV reader.
+
+Deliberate-break (regression guard for issue #42): with ``inputs.py`` from commit 672ae88
+(parent of the fix), ``test_truncated_csv_inside_quoted_field_is_rejected`` fails (no
+``InputError``—the reader accepts net_return 0.2 with a missing gross column). With the fix
+at HEAD it passes. Reproduce with::
+
+    cp src/manager_diagnostics/inputs.py /tmp/inputs_fixed.py
+    git show 672ae88:src/manager_diagnostics/inputs.py > src/manager_diagnostics/inputs.py
+    python -m pytest tests/test_inputs.py::test_truncated_csv_inside_quoted_field_is_rejected --no-cov
+    cp /tmp/inputs_fixed.py src/manager_diagnostics/inputs.py
+"""
 
 from __future__ import annotations
 
+import csv
+from io import StringIO
 from pathlib import Path
 
 import pytest
@@ -29,6 +42,49 @@ def test_year_end_is_consecutive(tmp_path: Path) -> None:
     table = read_monthly_csv(_write(tmp_path, "month,r\n2024-12,0.01\n2025-01,0.02\n"))
     assert table.months == ("2024-12", "2025-01")
     assert month_index("2025-01") - month_index("2024-12") == 1
+
+
+_TRUNCATED_RETURNS_CSV = 'month,net_return,gross_return\n2026-01,0.1,0.11\n2026-02,"0.2'
+
+
+def test_truncated_csv_stdlib_parser_yields_short_last_row() -> None:
+    """Document adversarial-panel scenario: csv.reader closes the quote at EOF."""
+    rows = list(csv.reader(StringIO(_TRUNCATED_RETURNS_CSV)))
+    assert rows[-1] == ["2026-02", "0.2"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _TRUNCATED_RETURNS_CSV,
+        _TRUNCATED_RETURNS_CSV.replace("gross_return", 'gross"return'),
+    ],
+    ids=["ordinary-header", "literal-quote-in-header"],
+)
+def test_truncated_csv_inside_quoted_field_is_rejected(tmp_path: Path, text: str) -> None:
+    """A partial export that ends mid-quoted-field must not parse as valid returns."""
+    with pytest.raises(InputError, match=r"row 3.*quoted field is not closed") as caught:
+        read_monthly_csv(_write(tmp_path, text))
+    assert "returns.csv" in str(caught.value)
+
+
+def test_reads_literal_and_escaped_quotes_in_column_names(tmp_path: Path) -> None:
+    table = read_monthly_csv(
+        _write(tmp_path, 'month,net"return,"gross""return"\n2026-01,0.01,"0.02"\n')
+    )
+    assert table.columns == {'net"return': (0.01,), 'gross"return': (0.02,)}
+
+
+def test_preserves_crlf_inside_quoted_column_name(tmp_path: Path) -> None:
+    path = tmp_path / "returns.csv"
+    path.write_bytes(b'month,"net\r\nreturn"\r\n2026-01,0.01\r\n')
+
+    assert read_monthly_csv(path).column("net\r\nreturn") == (0.01,)
+
+
+def test_reports_csv_syntax_errors_with_file_and_row(tmp_path: Path) -> None:
+    with pytest.raises(InputError, match=r"returns\.csv row 2:"):
+        read_monthly_csv(_write(tmp_path, 'month,r\n2026-01,"0.0"x\n'))
 
 
 def test_blank_rows_and_short_rows_are_tolerated(tmp_path: Path) -> None:

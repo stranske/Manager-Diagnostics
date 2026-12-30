@@ -59,7 +59,14 @@ def read_monthly_csv(path: Path, *, returns: bool = True) -> MonthlyTable:
     where a decimal belongs. Pass ``returns=False`` for files that hold levels, not returns.
     """
     with path.open(newline="", encoding="utf-8-sig") as handle:
-        rows = list(csv.reader(handle))
+        reader = csv.reader(handle, strict=True)
+        try:
+            rows = list(reader)
+        except csv.Error as error:
+            message = str(error)
+            if message == "unexpected end of data":
+                message = "quoted field is not closed"
+            raise InputError(f"{path.name} row {reader.line_num}: {message}") from error
     if not rows:
         raise InputError(f"{path.name}: the file is empty")
     header = [cell.strip() for cell in rows[0]]
