@@ -11,6 +11,7 @@ import csv
 import math
 import re
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 
 MONTH = re.compile(r"(\d{4})-(0[1-9]|1[0-2])")
@@ -51,6 +52,29 @@ def month_index(label: str) -> int:
     return int(match.group(1)) * 12 + int(match.group(2)) - 1
 
 
+def _reject_truncated_quoted_field(text: str, file_name: str) -> None:
+    """Refuse CSV text that ends before a closing quote (truncated export)."""
+    in_quotes = False
+    index = 0
+    while index < len(text):
+        character = text[index]
+        if in_quotes:
+            if character == '"':
+                if index + 1 < len(text) and text[index + 1] == '"':
+                    index += 2
+                    continue
+                in_quotes = False
+            index += 1
+        elif character == '"':
+            in_quotes = True
+            index += 1
+        else:
+            index += 1
+    if in_quotes:
+        row = len(text.splitlines())
+        raise InputError(f"{file_name} row {row}: quoted field is not closed")
+
+
 def read_monthly_csv(path: Path, *, returns: bool = True) -> MonthlyTable:
     """Read a monthly CSV file into a ``MonthlyTable``.
 
@@ -58,8 +82,9 @@ def read_monthly_csv(path: Path, *, returns: bool = True) -> MonthlyTable:
     value larger than ``MAX_ABS_MONTHLY_RETURN`` in size is refused as a percentage typed
     where a decimal belongs. Pass ``returns=False`` for files that hold levels, not returns.
     """
-    with path.open(newline="", encoding="utf-8-sig") as handle:
-        rows = list(csv.reader(handle))
+    text = path.read_text(encoding="utf-8-sig")
+    _reject_truncated_quoted_field(text, path.name)
+    rows = list(csv.reader(StringIO(text)))
     if not rows:
         raise InputError(f"{path.name}: the file is empty")
     header = [cell.strip() for cell in rows[0]]

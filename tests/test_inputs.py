@@ -31,6 +31,14 @@ def test_year_end_is_consecutive(tmp_path: Path) -> None:
     assert month_index("2025-01") - month_index("2024-12") == 1
 
 
+def test_truncated_csv_inside_quoted_field_is_rejected(tmp_path: Path) -> None:
+    """A partial export that ends mid-quoted-field must not parse as valid returns."""
+    text = 'month,net_return,gross_return\n2026-01,0.1,0.11\n2026-02,"0.2'
+    with pytest.raises(InputError, match=r"row 3.*quoted field is not closed") as caught:
+        read_monthly_csv(_write(tmp_path, text))
+    assert "returns.csv" in str(caught.value)
+
+
 def test_blank_rows_and_short_rows_are_tolerated(tmp_path: Path) -> None:
     table = read_monthly_csv(_write(tmp_path, "month,a,b\n2024-01,0.01\n\n2024-02,0.02,0.03\n"))
     assert table.column("b") == (None, 0.03)
