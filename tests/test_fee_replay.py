@@ -280,7 +280,17 @@ def test_fee_replay_workbook_clears_accrual_when_incentive_is_paid(tmp_path: Pat
     _assert_close(payload_month["paid"], expected["paid"])
     _assert_close(payload_month["net_nav"], expected["net_nav"])
 
-    model = formulas.ExcelModel().loads(str(out / "fee-replay.xlsx")).finish()
+    workbook_path = out / "fee-replay.xlsx"
+    formula_cells = _formula_cells(workbook_path)
+    accrual_formula = str(formula_cells["A!F8"].value)
+    paid_formula = str(formula_cells["A!G8"].value)
+    # fee_replay.py lines ~279–287: accrual must be 0 on crystallisation, not p*MAX(...) always.
+    assert accrual_formula.startswith("=IF(MOD(ROW()-7,")
+    assert "=0,0," in accrual_formula
+    assert paid_formula.startswith("=IF(MOD(ROW()-7,")
+    assert "F8" not in paid_formula  # pre-#22 used G=IF(...,F{row},0) and left F at full accrual
+
+    model = formulas.ExcelModel().loads(str(workbook_path)).finish()
     solution = model.calculate()
     row = 8
     _assert_close(_scalar(solution[f"'[fee-replay.xlsx]A'!F{row}"]), expected["accrual"])
