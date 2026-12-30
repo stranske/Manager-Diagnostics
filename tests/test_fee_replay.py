@@ -252,6 +252,52 @@ def test_fee_replay_workbook_agrees_with_python_varied_terms(tmp_path: Path) -> 
     _assert_workbook_agrees_with_python(DATA_VARIED, tmp_path)
 
 
+def test_fee_replay_workbook_clears_accrual_when_incentive_is_paid(tmp_path: Path) -> None:
+    """Regression for PR #6 review: paid monthly incentive must not leave accrual outstanding in xlsx."""
+    terms = _default_terms(
+        name="A",
+        management_fee_rate=0.0,
+        performance_fee_rate=0.20,
+        crystallisation_months=1,
+    )
+    gross = [0.10]
+    expected = fee_replay.replay_fees(gross, terms)[0]
+    _assert_close(expected["accrual"], 0.0)
+    _assert_close(expected["paid"], 2.0)
+    _assert_close(expected["net_nav"], 108.0)
+
+    fund = tmp_path / "fund"
+    fund.mkdir()
+    (fund / "returns.csv").write_text("month,gross_return\n2024-01,0.10\n", encoding="utf-8")
+    (fund / "terms.json").write_text(json.dumps({"classes": [terms]}), encoding="utf-8")
+    out = tmp_path / "out"
+    assert fee_replay.run(Namespace(fund_dir=fund, out=out)) == 0
+
+    payload_month = json.loads((out / "fee-replay.json").read_text(encoding="utf-8"))["classes"][0][
+        "monthly"
+    ][0]
+    _assert_close(payload_month["accrual"], expected["accrual"])
+    _assert_close(payload_month["paid"], expected["paid"])
+    _assert_close(payload_month["net_nav"], expected["net_nav"])
+
+    workbook_path = out / "fee-replay.xlsx"
+    formula_cells = _formula_cells(workbook_path)
+    accrual_formula = str(formula_cells["A!F8"].value)
+    paid_formula = str(formula_cells["A!G8"].value)
+    # fee_replay.py lines ~279–287: accrual must be 0 on crystallisation, not p*MAX(...) always.
+    assert accrual_formula.startswith("=IF(MOD(ROW()-7,")
+    assert "=0,0," in accrual_formula
+    assert paid_formula.startswith("=IF(MOD(ROW()-7,")
+    assert "F8" not in paid_formula  # pre-#22 used G=IF(...,F{row},0) and left F at full accrual
+
+    model = formulas.ExcelModel().loads(str(workbook_path)).finish()
+    solution = model.calculate()
+    row = 8
+    _assert_close(_scalar(solution[f"'[fee-replay.xlsx]A'!F{row}"]), expected["accrual"])
+    _assert_close(_scalar(solution[f"'[fee-replay.xlsx]A'!G{row}"]), expected["paid"])
+    _assert_close(_scalar(solution[f"'[fee-replay.xlsx]A'!J{row}"]), expected["net_nav"])
+
+
 def test_fee_replay_workbook_rounds_fee_ties_like_python(tmp_path: Path) -> None:
     fund = tmp_path / "fund"
     fund.mkdir()
