@@ -52,29 +52,6 @@ def month_index(label: str) -> int:
     return int(match.group(1)) * 12 + int(match.group(2)) - 1
 
 
-def _reject_truncated_quoted_field(text: str, file_name: str) -> None:
-    """Refuse CSV text that ends before a closing quote (truncated export)."""
-    in_quotes = False
-    index = 0
-    while index < len(text):
-        character = text[index]
-        if in_quotes:
-            if character == '"':
-                if index + 1 < len(text) and text[index + 1] == '"':
-                    index += 2
-                    continue
-                in_quotes = False
-            index += 1
-        elif character == '"':
-            in_quotes = True
-            index += 1
-        else:
-            index += 1
-    if in_quotes:
-        row = len(text.splitlines())
-        raise InputError(f"{file_name} row {row}: quoted field is not closed")
-
-
 def read_monthly_csv(path: Path, *, returns: bool = True) -> MonthlyTable:
     """Read a monthly CSV file into a ``MonthlyTable``.
 
@@ -83,8 +60,14 @@ def read_monthly_csv(path: Path, *, returns: bool = True) -> MonthlyTable:
     where a decimal belongs. Pass ``returns=False`` for files that hold levels, not returns.
     """
     text = path.read_text(encoding="utf-8-sig")
-    _reject_truncated_quoted_field(text, path.name)
-    rows = list(csv.reader(StringIO(text)))
+    reader = csv.reader(StringIO(text), strict=True)
+    try:
+        rows = list(reader)
+    except csv.Error as error:
+        message = str(error)
+        if message == "unexpected end of data":
+            message = "quoted field is not closed"
+        raise InputError(f"{path.name} row {reader.line_num}: {message}") from error
     if not rows:
         raise InputError(f"{path.name}: the file is empty")
     header = [cell.strip() for cell in rows[0]]

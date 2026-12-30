@@ -53,26 +53,31 @@ def test_truncated_csv_stdlib_parser_yields_short_last_row() -> None:
     assert rows[-1] == ["2026-02", "0.2"]
 
 
-def test_truncated_csv_inside_quoted_field_is_rejected(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "text",
+    [
+        _TRUNCATED_RETURNS_CSV,
+        _TRUNCATED_RETURNS_CSV.replace("gross_return", 'gross"return'),
+    ],
+    ids=["ordinary-header", "literal-quote-in-header"],
+)
+def test_truncated_csv_inside_quoted_field_is_rejected(tmp_path: Path, text: str) -> None:
     """A partial export that ends mid-quoted-field must not parse as valid returns."""
     with pytest.raises(InputError, match=r"row 3.*quoted field is not closed") as caught:
-        read_monthly_csv(_write(tmp_path, _TRUNCATED_RETURNS_CSV))
+        read_monthly_csv(_write(tmp_path, text))
     assert "returns.csv" in str(caught.value)
 
 
-def test_reject_truncated_quoted_field_allows_escaped_quotes_inside_field() -> None:
-    """Closing quote after a doubled quote inside the field must not be treated as truncation."""
-    from manager_diagnostics.inputs import _reject_truncated_quoted_field
+def test_reads_literal_and_escaped_quotes_in_column_names(tmp_path: Path) -> None:
+    table = read_monthly_csv(
+        _write(tmp_path, 'month,net"return,"gross""return"\n2026-01,0.01,"0.02"\n')
+    )
+    assert table.columns == {'net"return': (0.01,), 'gross"return': (0.02,)}
 
-    complete = 'month,r\n2026-01,"0.01""note"\n'
-    _reject_truncated_quoted_field(complete, "returns.csv")
 
-
-def test_reject_truncated_quoted_field_raises_before_csv_reader() -> None:
-    from manager_diagnostics.inputs import _reject_truncated_quoted_field
-
-    with pytest.raises(InputError, match=r"returns\.csv row 2: quoted field is not closed"):
-        _reject_truncated_quoted_field('month,r\n2026-01,"0.0', "returns.csv")
+def test_reports_csv_syntax_errors_with_file_and_row(tmp_path: Path) -> None:
+    with pytest.raises(InputError, match=r"returns\.csv row 2:"):
+        read_monthly_csv(_write(tmp_path, 'month,r\n2026-01,"0.0"x\n'))
 
 
 def test_blank_rows_and_short_rows_are_tolerated(tmp_path: Path) -> None:
