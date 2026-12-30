@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -624,6 +625,46 @@ def test_rule_calibrator_variance_factor_cancellation_fix() -> None:
     expected = 1.0 + rho
     actual = variance_factor(2, rho)
     assert actual == pytest.approx(expected, rel=1e-15), f"Expected {expected}, got {actual}"
+
+
+def _reference_check_probability_direct_ar1(
+    active_return: float,
+    tracking_error: float,
+    rho: float,
+    window: int,
+    threshold: float,
+) -> float:
+    """Steady-state firing probability using a direct AR(1) variance-factor sum (reference only)."""
+    if rho == 0.0 or window == 1:
+        vf = 1.0
+    else:
+        total = 0.0
+        rho_power = rho
+        for k in range(1, window):
+            total += float(window - k) * rho_power
+            rho_power *= rho
+        vf = 1.0 + 2.0 * total / float(window)
+    mu = active_return / 12.0
+    sigma = tracking_error / math.sqrt(12.0)
+    z = (threshold / 12.0 - mu) / (sigma * math.sqrt(vf / window))
+    return 0.5 * math.erfc(-z / math.sqrt(2.0))
+
+
+def test_36_month_firing_probability() -> None:
+    """Issue #36: 36-month below-zero rule must not collapse vf when rho is close to 1."""
+    window = 36
+    rho = 1.0 - 2.0**-40
+    active_return = 0.03
+    tracking_error = 0.06
+    threshold = 0.0
+
+    reference = _reference_check_probability_direct_ar1(
+        active_return, tracking_error, rho, window, threshold
+    )
+    assert round(reference * 100.0, 2) == 44.26
+
+    actual = check_probability(active_return, tracking_error, rho, window, threshold)
+    assert round(actual * 100.0, 2) == round(reference * 100.0, 2)
 
 
 def test_rule_calibrator_handles_mixed_statistic_labels_with_whitespace(
