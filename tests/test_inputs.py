@@ -1,4 +1,15 @@
-"""Tests for the shared monthly CSV reader."""
+"""Tests for the shared monthly CSV reader.
+
+Deliberate-break (regression guard for issue #42): with inputs.py from commit 672ae88,
+``test_truncated_csv_inside_quoted_field_is_rejected`` fails (no InputError). With the fix at
+HEAD it passes. Reproduce with::
+
+    git show 672ae88:src/manager_diagnostics/inputs.py > /tmp/inputs_pre_fix.py
+    cp src/manager_diagnostics/inputs.py /tmp/inputs_fixed.py
+    cp /tmp/inputs_pre_fix.py src/manager_diagnostics/inputs.py
+    python -m pytest tests/test_inputs.py::test_truncated_csv_inside_quoted_field_is_rejected --no-cov
+    cp /tmp/inputs_fixed.py src/manager_diagnostics/inputs.py
+"""
 
 from __future__ import annotations
 
@@ -8,7 +19,13 @@ from pathlib import Path
 
 import pytest
 
-from manager_diagnostics.inputs import InputError, MonthlyTable, month_index, read_monthly_csv
+from manager_diagnostics.inputs import (
+    InputError,
+    MonthlyTable,
+    _reject_truncated_quoted_field,
+    month_index,
+    read_monthly_csv,
+)
 
 
 def _write(tmp_path: Path, text: str, name: str = "returns.csv") -> Path:
@@ -47,6 +64,17 @@ def test_truncated_csv_inside_quoted_field_is_rejected(tmp_path: Path) -> None:
     with pytest.raises(InputError, match=r"row 3.*quoted field is not closed") as caught:
         read_monthly_csv(_write(tmp_path, _TRUNCATED_RETURNS_CSV))
     assert "returns.csv" in str(caught.value)
+
+
+def test_reject_truncated_quoted_field_allows_escaped_quotes_inside_field() -> None:
+    """Closing quote after a doubled quote inside the field must not be treated as truncation."""
+    complete = 'month,r\n2026-01,"0.01""note"\n'
+    _reject_truncated_quoted_field(complete, "returns.csv")
+
+
+def test_reject_truncated_quoted_field_raises_before_csv_reader() -> None:
+    with pytest.raises(InputError, match=r"returns\.csv row 2: quoted field is not closed"):
+        _reject_truncated_quoted_field('month,r\n2026-01,"0.0', "returns.csv")
 
 
 def test_blank_rows_and_short_rows_are_tolerated(tmp_path: Path) -> None:
