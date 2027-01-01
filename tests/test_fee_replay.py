@@ -286,33 +286,26 @@ def test_fee_replay_workbook_recalculates_both_classes_after_one_return_edit(
 
     month_row = month_index + 8
     ending_row = len(months) + 7
-    class_cells = {}
     for class_index, sheet_name in enumerate(("A", "B")):
+        sheet_ref = f"'[fee-replay.xlsx]{sheet_name}'!"
+        return_key = f"{sheet_ref}B{month_row}"
+        nav_key = f"{sheet_ref}J{ending_row}"
+        before_return, after_return = _scalar(initial[return_key]), _scalar(edited[return_key])
+        before_nav, after_nav = _scalar(initial[nav_key]), _scalar(edited[nav_key])
+        assert abs(after_return - before_return) > TOL, f"{return_key} stayed at {before_return}"
+        assert abs(after_nav - before_nav) > TOL, f"{nav_key} stayed at {before_nav}"
+
+        for row, (original_return, edited_return) in enumerate(
+            zip(gross, edited_gross, strict=True), start=8
+        ):
+            key = f"{sheet_ref}B{row}"
+            assert _scalar(initial[key]) == pytest.approx(original_return, abs=TOL, rel=0), key
+            assert _scalar(edited[key]) == pytest.approx(edited_return, abs=TOL, rel=0), key
+
         initial_nav = expected_initial["classes"][class_index]["summary"]["ending_net_nav"]
-        expected_nav = expected_edited["classes"][class_index]["summary"]["ending_net_nav"]
-        class_cells[f"'[fee-replay.xlsx]{sheet_name}'!B{month_row}"] = (
-            gross[month_index],
-            edited_gross[month_index],
-        )
-        class_cells[f"'[fee-replay.xlsx]{sheet_name}'!J{ending_row}"] = initial_nav, expected_nav
-
-    unchanged = {}
-    for key in class_cells:
-        before = _scalar(initial[key])
-        after = _scalar(edited[key])
-        if abs(after - before) <= TOL:
-            unchanged[key] = before
-    assert (
-        not unchanged
-    ), f"Class return or ending NAV cells did not respond to the edit: {unchanged}"
-    for key, (expected_before, expected_after) in class_cells.items():
-        _assert_close(_scalar(initial[key]), expected_before)
-        _assert_close(_scalar(edited[key]), expected_after)
-
-    for sheet_name in ("A", "B"):
-        for row, expected_return in enumerate(edited_gross, start=8):
-            key = f"'[fee-replay.xlsx]{sheet_name}'!B{row}"
-            assert _scalar(edited[key]) == pytest.approx(expected_return, abs=TOL, rel=0), key
+        edited_nav = expected_edited["classes"][class_index]["summary"]["ending_net_nav"]
+        assert before_nav == pytest.approx(initial_nav, abs=TOL, rel=0), nav_key
+        assert after_nav == pytest.approx(edited_nav, abs=TOL, rel=0), nav_key
 
     summary_sections = (
         (expected_initial["classes"][0]["summary"], expected_edited["classes"][0]["summary"], 2),
