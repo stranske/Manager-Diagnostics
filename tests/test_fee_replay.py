@@ -263,7 +263,11 @@ def test_fee_replay_workbook_recalculates_both_classes_after_one_return_edit(
     initial = formulas.ExcelModel().loads(str(workbook_path)).finish().calculate()
 
     workbook = load_workbook(workbook_path)
-    input_cell = workbook["summary"][f"E{len(months) + 1}"]
+    summary = workbook["summary"]
+    input_row = len(months) + 1
+    assert summary["E1"].value == "Shared gross return"
+    assert summary[f"D{input_row}"].value == months[-1]
+    input_cell = summary[f"E{input_row}"]
     _assert_close(input_cell.value, gross[-1])
     gross[-1] += 0.0125
     input_cell.value = gross[-1]
@@ -274,10 +278,14 @@ def test_fee_replay_workbook_recalculates_both_classes_after_one_return_edit(
     expected = fee_replay.build_output(months, gross, fee_replay.load_terms(DATA / "terms.json"))
 
     class_row = len(months) + 7
-    for sheet_name in ("A", "B"):
-        key = f"'[fee-replay.xlsx]{sheet_name}'!B{class_row}"
-        assert abs(_scalar(edited[key]) - _scalar(initial[key])) > TOL, key
-        _assert_close(_scalar(edited[key]), gross[-1])
+    for class_index, sheet_name in enumerate(("A", "B")):
+        expected_nav = expected["classes"][class_index]["summary"]["ending_net_nav"]
+        for column, expected_value in (("B", gross[-1]), ("J", expected_nav)):
+            key = f"'[fee-replay.xlsx]{sheet_name}'!{column}{class_row}"
+            before = _scalar(initial[key])
+            after = _scalar(edited[key])
+            assert abs(after - before) > TOL, f"{key} stayed at {before}"
+            _assert_close(after, expected_value)
 
     summary_sections = (
         (expected["classes"][0]["summary"], range(2, 9)),
