@@ -57,13 +57,13 @@ pathspec==1.1.1
     # via
     #   black
     #   mypy
-platformdirs==4.14.9
+platformdirs==4.16.0
     # via black
 pluggy==1.7.0
     # via
     #   pytest
     #   pytest-cov
-pygments==2.21.0
+pygments==2.21.1
     # via pytest
 pytest==9.2.0
     # via
@@ -75,20 +75,20 @@ python-dateutil==4.0.0
     # via formulas
 pytokens==0.4.1
     # via black
-pyyaml==6.0.4
+pyyaml==6.0.5
     # via manager-diagnostics (pyproject.toml)
 referencing==0.37.0
     # via
     #   manager-diagnostics (pyproject.toml)
     #   jsonschema
     #   jsonschema-specifications
-regex==2026.12.23
+regex==2026.12.25
     # via formulas
 rfc3339-validator==0.1.4
     # via manager-diagnostics (pyproject.toml)
 rfc3986-validator==0.1.1
     # via manager-diagnostics (pyproject.toml)
-rpds-py==2026.9.1
+rpds-py==2026.12.2
     # via
     #   jsonschema
     #   referencing
