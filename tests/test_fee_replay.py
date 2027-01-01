@@ -252,8 +252,9 @@ def test_fee_replay_workbook_agrees_with_python_varied_terms(tmp_path: Path) -> 
     _assert_workbook_agrees_with_python(DATA_VARIED, tmp_path)
 
 
+@pytest.mark.parametrize("months_from_end", [1, 2], ids=["final-month", "prior-month"])
 def test_fee_replay_workbook_recalculates_both_classes_after_one_return_edit(
-    tmp_path: Path,
+    tmp_path: Path, months_from_end: int
 ) -> None:
     assert fee_replay.run(Namespace(fund_dir=DATA, out=tmp_path)) == 0
     workbook_path = tmp_path / "fee-replay.xlsx"
@@ -262,32 +263,49 @@ def test_fee_replay_workbook_recalculates_both_classes_after_one_return_edit(
     gross = [float(value) for value in returns.column("gross_return") if value is not None]
     terms = fee_replay.load_terms(DATA / "terms.json")
     expected_initial = fee_replay.build_output(months, gross, terms)
-    edited_gross = [*gross[:-1], gross[-1] + 0.0125]
+    month_index = len(months) - months_from_end
+    edited_gross = gross.copy()
+    edited_gross[month_index] += 0.0125
     expected_edited = fee_replay.build_output(months, edited_gross, terms)
     initial = formulas.ExcelModel().loads(str(workbook_path)).finish().calculate()
 
     workbook = load_workbook(workbook_path)
     summary = workbook["summary"]
-    input_row = len(months) + 1
+    input_row = month_index + 2
     assert summary["E1"].value == "Shared gross return"
-    assert summary[f"D{input_row}"].value == months[-1]
+    assert summary[f"D{input_row}"].value == months[month_index]
     input_cell = summary[f"E{input_row}"]
-    _assert_close(input_cell.value, gross[-1])
-    input_cell.value = edited_gross[-1]
+    _assert_close(input_cell.value, gross[month_index])
+    input_cell.value = edited_gross[month_index]
     workbook.save(workbook_path)
     workbook.close()
 
     edited = formulas.ExcelModel().loads(str(workbook_path)).finish().calculate()
 
-    class_row = len(months) + 7
+    month_row = month_index + 8
+    ending_row = len(months) + 7
+    class_cells = {}
     for class_index, sheet_name in enumerate(("A", "B")):
+        initial_nav = expected_initial["classes"][class_index]["summary"]["ending_net_nav"]
         expected_nav = expected_edited["classes"][class_index]["summary"]["ending_net_nav"]
-        for column, expected_value in (("B", edited_gross[-1]), ("J", expected_nav)):
-            key = f"'[fee-replay.xlsx]{sheet_name}'!{column}{class_row}"
-            before = _scalar(initial[key])
-            after = _scalar(edited[key])
-            assert abs(after - before) > TOL, f"{key} stayed at {before}"
-            _assert_close(after, expected_value)
+        class_cells[f"'[fee-replay.xlsx]{sheet_name}'!B{month_row}"] = (
+            gross[month_index],
+            edited_gross[month_index],
+        )
+        class_cells[f"'[fee-replay.xlsx]{sheet_name}'!J{ending_row}"] = initial_nav, expected_nav
+
+    unchanged = {}
+    for key in class_cells:
+        before = _scalar(initial[key])
+        after = _scalar(edited[key])
+        if abs(after - before) <= TOL:
+            unchanged[key] = before
+    assert (
+        not unchanged
+    ), f"Class return or ending NAV cells did not respond to the edit: {unchanged}"
+    for key, (expected_before, expected_after) in class_cells.items():
+        _assert_close(_scalar(initial[key]), expected_before)
+        _assert_close(_scalar(edited[key]), expected_after)
 
     summary_sections = (
         (expected_initial["classes"][0]["summary"], expected_edited["classes"][0]["summary"], 2),
