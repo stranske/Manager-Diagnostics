@@ -252,9 +252,11 @@ def test_fee_replay_workbook_agrees_with_python_varied_terms(tmp_path: Path) -> 
     _assert_workbook_agrees_with_python(DATA_VARIED, tmp_path)
 
 
-@pytest.mark.parametrize("months_from_end", [1, 2], ids=["final-month", "prior-month"])
+@pytest.mark.parametrize(
+    "month_offset", [-1, -2, 0], ids=["final-month", "prior-month", "first-month"]
+)
 def test_fee_replay_workbook_recalculates_both_classes_after_one_return_edit(
-    tmp_path: Path, months_from_end: int
+    tmp_path: Path, month_offset: int
 ) -> None:
     assert fee_replay.run(Namespace(fund_dir=DATA, out=tmp_path)) == 0
     workbook_path = tmp_path / "fee-replay.xlsx"
@@ -263,7 +265,7 @@ def test_fee_replay_workbook_recalculates_both_classes_after_one_return_edit(
     gross = [float(value) for value in returns.column("gross_return") if value is not None]
     terms = fee_replay.load_terms(DATA / "terms.json")
     expected_initial = fee_replay.build_output(months, gross, terms)
-    month_index = len(months) - months_from_end
+    month_index = range(len(months))[month_offset]
     edited_gross = gross.copy()
     edited_gross[month_index] += 0.0125
     expected_edited = fee_replay.build_output(months, edited_gross, terms)
@@ -306,6 +308,11 @@ def test_fee_replay_workbook_recalculates_both_classes_after_one_return_edit(
     for key, (expected_before, expected_after) in class_cells.items():
         _assert_close(_scalar(initial[key]), expected_before)
         _assert_close(_scalar(edited[key]), expected_after)
+
+    for sheet_name in ("A", "B"):
+        for row, expected_return in enumerate(edited_gross, start=8):
+            key = f"'[fee-replay.xlsx]{sheet_name}'!B{row}"
+            assert _scalar(edited[key]) == pytest.approx(expected_return, abs=TOL, rel=0), key
 
     summary_sections = (
         (expected_initial["classes"][0]["summary"], expected_edited["classes"][0]["summary"], 2),
