@@ -20,6 +20,15 @@ from manager_diagnostics.tools import fee_replay
 DATA = Path(__file__).parent / "data" / "fee_replay"
 DATA_VARIED = Path(__file__).parent / "data" / "fee_replay_varied"
 TOL = 1e-6
+SUMMARY_LABELS = (
+    "total_management_fee",
+    "total_incentive_fee",
+    "ending_net_nav",
+    "annualized_gross_return",
+    "annualized_net_return",
+    "fee_drag",
+    "gain_to_high_water_mark",
+)
 
 
 def _default_terms(**overrides: object) -> dict[str, object]:
@@ -218,22 +227,13 @@ def _assert_workbook_agrees_with_python(fund_dir: Path, tmp_path: Path) -> None:
         assert crystallised["accrual"] == 0.0
         assert _scalar(solution[f"'[fee-replay.xlsx]{sheet_name}'!F{crystallised_row}"]) == 0.0
 
-    summary_labels = (
-        "total_management_fee",
-        "total_incentive_fee",
-        "ending_net_nav",
-        "annualized_gross_return",
-        "annualized_net_return",
-        "fee_drag",
-        "gain_to_high_water_mark",
-    )
     summary_sections = (
         (payload["classes"][0]["summary"], range(2, 9)),
         (payload["classes"][1]["summary"], range(10, 17)),
         (payload["class_b_minus_a"], range(18, 25)),
     )
     for section_payload, rows in summary_sections:
-        for label, row in zip(summary_labels, rows, strict=True):
+        for label, row in zip(SUMMARY_LABELS, rows, strict=True):
             key = f"'[fee-replay.xlsx]SUMMARY'!B{row}"
             cell_key = f"summary!B{row}"
             assert key in solution
@@ -250,6 +250,47 @@ def test_fee_replay_workbook_agrees_with_python(tmp_path: Path) -> None:
 def test_fee_replay_workbook_agrees_with_python_varied_terms(tmp_path: Path) -> None:
     # Class B: hurdle 6%, no high-water mark, crystallisation every 3 months.
     _assert_workbook_agrees_with_python(DATA_VARIED, tmp_path)
+
+
+def test_fee_replay_workbook_recalculates_both_classes_after_one_return_edit(
+    tmp_path: Path,
+) -> None:
+    assert fee_replay.run(Namespace(fund_dir=DATA, out=tmp_path)) == 0
+    workbook_path = tmp_path / "fee-replay.xlsx"
+    payload = json.loads((tmp_path / "fee-replay.json").read_text(encoding="utf-8"))
+    months = tuple(payload["months"])
+    gross = [row["gross_return"] for row in payload["classes"][0]["monthly"]]
+    initial = formulas.ExcelModel().loads(str(workbook_path)).finish().calculate()
+
+    workbook = load_workbook(workbook_path)
+    input_cell = workbook["summary"][f"E{len(months) + 1}"]
+    _assert_close(input_cell.value, gross[-1])
+    gross[-1] += 0.0125
+    input_cell.value = gross[-1]
+    workbook.save(workbook_path)
+    workbook.close()
+
+    edited = formulas.ExcelModel().loads(str(workbook_path)).finish().calculate()
+    expected = fee_replay.build_output(months, gross, fee_replay.load_terms(DATA / "terms.json"))
+
+    class_row = len(months) + 7
+    for sheet_name in ("A", "B"):
+        key = f"'[fee-replay.xlsx]{sheet_name}'!B{class_row}"
+        assert abs(_scalar(edited[key]) - _scalar(initial[key])) > TOL, key
+        _assert_close(_scalar(edited[key]), gross[-1])
+
+    summary_sections = (
+        (expected["classes"][0]["summary"], range(2, 9)),
+        (expected["classes"][1]["summary"], range(10, 17)),
+        (expected["class_b_minus_a"], range(18, 25)),
+    )
+    for section, rows in summary_sections:
+        for label, row in zip(SUMMARY_LABELS, rows, strict=True):
+            key = f"'[fee-replay.xlsx]SUMMARY'!B{row}"
+            actual = _scalar(edited[key])
+            if label == "ending_net_nav":
+                assert abs(actual - _scalar(initial[key])) > TOL, key
+            _assert_close(actual, section[label])
 
 
 def test_fee_replay_workbook_clears_accrual_when_incentive_is_paid(tmp_path: Path) -> None:

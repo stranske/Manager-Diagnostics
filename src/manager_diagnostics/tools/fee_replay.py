@@ -237,7 +237,6 @@ def _terms_layout(sheet: Worksheet, terms: dict[str, Any]) -> dict[str, str]:
 def _write_class_sheet(
     sheet: Worksheet,
     months: tuple[str, ...],
-    gross: list[float],
     terms: dict[str, Any],
 ) -> None:
     refs = _terms_layout(sheet, terms)
@@ -265,10 +264,10 @@ def _write_class_sheet(
     sheet["J7"] = 100
     sheet["L7"] = 0
 
-    for offset, (label, gross_value) in enumerate(zip(months, gross, strict=True), start=8):
-        row = offset
+    for offset, label in enumerate(months):
+        row = 8 + offset
         sheet.cell(row=row, column=1, value=label)
-        sheet.cell(row=row, column=2, value=gross_value)
+        sheet.cell(row=row, column=2, value=f"='summary'!E{2 + offset}")
 
         sheet.cell(row=row, column=3, value=f"=H{row - 1}")
         sheet.cell(row=row, column=4, value=f"=C{row}*{refs['m']}/12")
@@ -299,8 +298,6 @@ def _write_class_sheet(
         sheet.cell(row=row, column=11, value=f"=J{row}/J{row - 1}-1")
         sheet.cell(row=row, column=13, value=f"=1+B{row}")
         sheet.cell(row=row, column=14, value=f"=1+K{row}")
-
-    _ = 7 + len(months)
 
 
 def _summary_row(
@@ -367,10 +364,18 @@ def write_workbook(
     for terms in classes:
         name = str(terms["name"])
         sheet = book.create_sheet(title=name)
-        _write_class_sheet(sheet, months, gross, terms)
+        _write_class_sheet(sheet, months, terms)
         sheet_names.append(name)
 
     summary = book.create_sheet(title="summary")
+    summary["D1"] = "Month"
+    summary["E1"] = "Shared gross return"
+    summary.column_dimensions["D"].width = 12
+    summary.column_dimensions["E"].width = 22
+    for row, (month, gross_return) in enumerate(zip(months, gross, strict=True), start=2):
+        summary.cell(row=row, column=4, value=month)
+        summary.cell(row=row, column=5, value=gross_return)
+
     summary_labels = (
         "total_management_fee",
         "total_incentive_fee",
