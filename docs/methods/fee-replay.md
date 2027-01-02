@@ -30,6 +30,12 @@ Annualised gross and net returns follow `perf.annual_return` in
 returns in the window. Fee drag is annualised gross minus annualised net. Gain needed to regain
 the high-water mark is `max(H / net NAV - 1, 0)` at the end.
 
+## Workbook inputs
+
+In `fee-replay.xlsx`, edit the **Shared gross return** column (E) on the `summary` sheet.
+Column D identifies the month for each return. Enter returns as decimals, such as `0.02` for
+2%. Every class sheet uses this series to recalculate its monthly results and the comparison.
+
 ## Worked vectors
 
 Terms not stated below are management fee 0, hurdle 0, monthly crystallisation (`c` = 1), and
